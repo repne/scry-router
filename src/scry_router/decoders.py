@@ -122,11 +122,11 @@ def extract_adasparse_kept(
     for p_txt, c_spans, w_vec in zip(p_texts, cs_list, w_vecs):
         if not c_spans or w_vec.size == 0:
             continue
-        n_spans = len(c_spans)
+        n_spans = min(len(c_spans), int(w_vec.size))
         span_ptr = 0
-        for m in re.finditer(r"[a-z0-9]+", p_txt.lower()):
+        for m in re.finditer(r"[a-zA-Z0-9]+", p_txt):
             ws, we = m.start(), m.end()
-            word = m.group(0)
+            word = m.group(0).lower()
             if word in STOPWORDS or (exclude_q and word in q_set) or (word in excl_set):
                 continue
             while span_ptr < n_spans and c_spans[span_ptr][1] <= ws:
@@ -318,8 +318,8 @@ def extract_cand_frontier_bridge(
     tok_masked = np.zeros(n_tok, dtype=bool)
     if excl_set:
         span_ptr = 0
-        for m in re.finditer(r"[a-z0-9]+", cand_text.lower()):
-            if m.group(0) not in excl_set:
+        for m in re.finditer(r"[a-zA-Z0-9]+", cand_text):
+            if m.group(0).lower() not in excl_set:
                 continue
             ws, we = m.start(), m.end()
             while span_ptr < n_tok and cs_trim[span_ptr][1] <= ws:

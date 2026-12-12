@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import io
 import json
 from pathlib import Path
 
 from scry_router import (
     MODEL_REGISTRY,
+    ModelSpec,
     ScryConfig,
     cli,
     get_model_spec,
     list_models,
+    register_model,
     resolve_checkpoint_path,
 )
-from tests.conftest import make_tiny_scry_model, write_test_bf16_checkpoint
+from tests.conftest import make_sample_candidates, make_tiny_scry_model, write_test_bf16_checkpoint
 
 
 def test_registry_has_all_v1_and_v2_checkpoints() -> None:
@@ -120,3 +123,66 @@ def test_cli_models_and_info(tmp_path: Path, capsys) -> None:
     assert info["quantization"] == "bf16"
     assert info["has_scry_heads"] is True
     assert info["has_scry_set_head"] is True
+
+
+def test_register_model_mixed_case_and_tilde_path_resolution(tmp_path: Path, monkeypatch) -> None:
+    spec = ModelSpec(
+        alias="Custom-MixedCase",
+        repo_id="org/custom-scry",
+        version="v2",
+        size="0.8B",
+        quantization="none",
+    )
+    monkeypatch.setitem(MODEL_REGISTRY, spec.alias, spec)
+    register_model(spec)
+    assert get_model_spec("Custom-MixedCase") == spec
+    assert get_model_spec("custom-mixedcase") == spec
+
+    model = make_tiny_scry_model(version="v1", seed=93)
+    ckpt_dir = write_test_bf16_checkpoint(model, tmp_path / "my_ckpt")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert resolve_checkpoint_path("~/my_ckpt") == ckpt_dir
+
+
+def test_cli_route_accepts_list_and_object_on_stdin(tmp_path: Path, monkeypatch, capsys) -> None:
+    model = make_tiny_scry_model(version="v1", num_hidden_layers=8, seed=97)
+    ckpt_dir = write_test_bf16_checkpoint(model, tmp_path / "cli_route_ckpt")
+
+    # Patch AutoTokenizer.from_pretrained so CLI uses our deterministic MockOffsetTokenizer
+    import transformers
+
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        staticmethod(lambda *a, **kw: model.tokenizer),
+    )
+
+    cands = make_sample_candidates(4)
+    # 1. JSON list on stdin with --question
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(json.dumps(cands)))
+    rc1 = cli.main(
+        [
+            "route",
+            str(ckpt_dir),
+            "--device",
+            "cpu",
+            "--local-files-only",
+            "--question",
+            "Where was Nolan born?",
+        ]
+    )
+    assert rc1 == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert len(out1["scores"]) == 4
+    assert len(out1["selected_indices"]) >= 1
+
+    # 2. JSON object on stdin
+    monkeypatch.setattr(
+        cli.sys,
+        "stdin",
+        io.StringIO(json.dumps({"question": "Where was Nolan born?", "candidates": cands})),
+    )
+    rc2 = cli.main(["route", str(ckpt_dir), "--device", "cpu", "--local-files-only"])
+    assert rc2 == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["selected_indices"] == out1["selected_indices"]

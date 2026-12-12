@@ -227,17 +227,21 @@ class ScryHeads(nn.Module):
         s_t = torch.einsum("m,bml->bl", self.w, log_r) + self.b
         cand_scores = pool_candidates_top_m(s_t, cand_spans, top_m=self.top_m, tau=self.pool_tau)
 
-        masked_scores = cand_scores.masked_fill(~cand_valid_mask, float("-inf"))
-        max_scores = masked_scores.max(dim=-1, keepdim=True).values
-        max_scores = torch.where(
-            torch.isfinite(max_scores), max_scores, torch.zeros_like(max_scores)
-        )
-        member_logits = (
-            self.alpha_0 * cand_scores
-            + self.alpha_1 * (cand_scores - max_scores)
-            + self.beta_0
-        )
-        member_probs = torch.sigmoid(member_logits)
+        if cand_scores.shape[1] > 0:
+            masked_scores = cand_scores.masked_fill(~cand_valid_mask, float("-inf"))
+            max_scores = masked_scores.max(dim=-1, keepdim=True).values
+            max_scores = torch.where(
+                torch.isfinite(max_scores), max_scores, torch.zeros_like(max_scores)
+            )
+            member_logits = (
+                self.alpha_0 * cand_scores
+                + self.alpha_1 * (cand_scores - max_scores)
+                + self.beta_0
+            )
+            member_probs = torch.sigmoid(member_logits)
+        else:
+            member_logits = cand_scores.new_zeros((cand_scores.shape[0], 0))
+            member_probs = cand_scores.new_zeros((cand_scores.shape[0], 0))
 
         per_head_entropy, per_head_top2_mass, sorted_top6_scores = compute_head_distribution_stats(
             r=r_f,

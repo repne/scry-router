@@ -206,11 +206,17 @@ def build_cand_bi_attention_mapping(
 ) -> Dict[str, Any]:
     """Construct `{"full_attention": M_bi, "linear_attention": 2D mask}` for Scry v2 `cand_bi_fullattn`."""
     full_mask: Any = None
-    if use_flex and token_to_cand.is_cuda:
+    seq_len = int(token_to_cand.shape[1])
+    if (
+        use_flex
+        and token_to_cand.is_cuda
+        and seq_len >= 128
+        and _get_leaf_compiled_flex_attention() is not None
+    ):
         try:
             from torch.nn.attention.flex_attention import create_block_mask
 
-            bsz, seq_len = token_to_cand.shape
+            bsz = int(token_to_cand.shape[0])
             is_cand = token_to_cand >= 0
             has_cand = is_cand.any(dim=1)
             first_cand = torch.argmax(is_cand.to(torch.int64), dim=1)

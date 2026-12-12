@@ -100,9 +100,15 @@ def list_models(version: Optional[str] = None) -> List[ModelSpec]:
 
 def get_model_spec(name_or_alias: str) -> Optional[ModelSpec]:
     """Look up a registered `ModelSpec` by canonical alias or shorthand."""
-    key = str(name_or_alias).strip().lower()
+    raw = str(name_or_alias).strip()
+    if raw in MODEL_REGISTRY:
+        return MODEL_REGISTRY[raw]
+    key = raw.lower()
     if key in MODEL_REGISTRY:
         return MODEL_REGISTRY[key]
+    for reg_key, spec in MODEL_REGISTRY.items():
+        if reg_key.lower() == key:
+            return spec
     mapped = _ALIAS_MAP.get(key)
     if mapped is not None:
         return MODEL_REGISTRY.get(mapped)
@@ -172,7 +178,7 @@ def resolve_checkpoint_path(
       2. Registered preset alias (`"v1-0.8b"`, `"v1-0.8b-w4w8"`, `"v2-0.8b"`, `"v2-4b"`).
       3. HuggingFace Hub repo ID (e.g. `"repne/Scry2-4B"`, `"repne/scry-0.8b-omni-w4w8"`).
     """
-    p = Path(path_or_model)
+    p = Path(path_or_model).expanduser()
     if p.exists():
         if not p.is_dir():
             raise FileNotFoundError(f"Expected a Scry checkpoint directory, got file: {p}")

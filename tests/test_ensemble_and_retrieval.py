@@ -110,3 +110,65 @@ def test_bm25_index_thread_safe_concurrent_search() -> None:
             assert got == expected[idx]
             assert got[0] == idx
 
+
+def test_ensemble_empty_pools_and_extreme_suff_logit_no_overflow() -> None:
+    model = make_tiny_scry_model(version="v2", seed=67)
+    router = ScryRouter.from_model(model)
+    ens = ScryEnsemble(router, k_ens=3, seed=42)
+    cands = make_sample_candidates(6)
+
+    single_empty = ens.predict_pool("Any question?", [])
+    assert single_empty["k_ens"] == 0
+    assert single_empty["p_sufficient"] == 0.0
+    assert single_empty["stop_search"] is False
+
+    all_empty = ens.predict_pool_batch(["q1", "q2"], [[], []])
+    assert len(all_empty) == 2
+    assert all(r["k_ens"] == 0 and r["p_sufficient"] == 0.0 and r["stop_search"] is False for r in all_empty)
+
+    mixed = ens.predict_pool_batch(["q_empty", "Where was Nolan born?"], [[], cands], batch_size=4)
+    assert mixed[0]["k_ens"] == 0
+    assert mixed[0]["p_sufficient"] == 0.0
+    assert mixed[0]["stop_search"] is False
+    assert mixed[1]["k_ens"] == 3
+    assert len(mixed[1]["scores"]) == 6
+
+    # Extreme negative suff_logit must not raise OverflowError in sigmoid
+    model.heads.suff_temperature.fill_(0.01)
+    model.heads.suff_bias.fill_(-5000.0)
+    extreme = ens.predict_pool("Where was Nolan born?", cands)
+    assert 0.0 <= extreme["p_sufficient"] <= 1.0
+
+
+def test_bm25_and_multihop_edge_cases() -> None:
+    # Empty / whitespace-only corpus must not divide by zero
+    empty_bm25 = BM25Index(["", "   "])
+    assert empty_bm25.avgdl >= 1.0
+    assert empty_bm25.search_text("anything", k=2) == [0, 1]
+
+    # Mixed-case weighted terms must match lowercase postings
+    bm25 = BM25Index(
+        [
+            "Inception was directed by Christopher Nolan.",
+            "Botany studies plants and photosynthesis.",
+        ]
+    )
+    assert bm25.search_weighted([("Inception", 3.0), ("Nolan", 2.0)], k=1) == [0]
+
+    router = ScryRouter.from_model(make_tiny_scry_model(version="v1", seed=73))
+    with pytest.raises(ValueError, match="pool_size"):
+        MultiHopRetriever(router=router, retriever=bm25, pool_size=0)
+    with pytest.raises(ValueError, match="k_keep"):
+        MultiHopRetriever(router=router, retriever=bm25, k_keep=0)
+
+    # Duplicate initial_doc_ids are deduplicated cleanly
+    mh = MultiHopRetriever(router=router, retriever=bm25, pool_size=4, k_keep=2, max_rounds=1)
+    res = mh.search("Inception director", initial_doc_ids=[0, 0, 1, 0])
+    assert res.trace[0].pool_doc_ids == [0, 1]
+
+    # Empty initial retrieval pool returns cleanly without crashing
+    res_empty = mh.search("Inception director", initial_doc_ids=[])
+    assert res_empty.selected_doc_ids == []
+    assert res_empty.selected_texts == []
+    assert res_empty.rounds_executed == 1
+

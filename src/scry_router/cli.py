@@ -17,6 +17,7 @@ from scry_router.config import (
     VALID_SELECTION_POLICIES,
     ScryConfig,
 )
+from scry_router.quantization import is_quantized_checkpoint_dir
 from scry_router.registry import download_model, list_models, resolve_checkpoint_path
 from scry_router.router import ScryRouter
 
@@ -72,9 +73,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
     )
     raw_cfg = json.loads((cdir / "scry_config.json").read_text(encoding="utf-8"))
     cfg = ScryConfig.from_dict(raw_cfg)
-    is_quant = (cdir / "quant_config.json").is_file() and (
-        cdir / "quantized_backbone.safetensors"
-    ).is_file()
+    is_quant = is_quantized_checkpoint_dir(cdir)
 
     info: Dict[str, Any] = {
         "checkpoint_dir": str(cdir),
@@ -119,32 +118,29 @@ def _cmd_info(args: argparse.Namespace) -> int:
 
 def _cmd_route(args: argparse.Namespace) -> int:
     if args.candidates_file:
-        raw_cands = json.loads(Path(args.candidates_file).read_text(encoding="utf-8"))
-        if isinstance(raw_cands, dict) and "candidates" in raw_cands:
-            candidates = raw_cands["candidates"]
-            question = args.question or raw_cands.get("question", "")
-        elif isinstance(raw_cands, list):
-            candidates = raw_cands
-            question = args.question or ""
-        else:
-            raise ValueError("candidates-file must be a JSON list or an object with 'candidates'")
+        payload = json.loads(Path(args.candidates_file).read_text(encoding="utf-8"))
     else:
         payload = json.loads(sys.stdin.read())
-        question = args.question or payload["question"]
+
+    if isinstance(payload, dict) and "candidates" in payload:
         candidates = payload["candidates"]
+        question = args.question or payload.get("question", "")
+    elif isinstance(payload, list):
+        candidates = payload
+        question = args.question or ""
+    else:
+        raise ValueError("Input JSON must be a list of passages or an object with 'candidates'")
 
     if not question:
         raise ValueError("A non-empty --question (or 'question' key in input JSON) is required.")
 
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
-    dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
     router = ScryRouter.from_pretrained(
         args.checkpoint,
         quantization=args.quantization,
         mode=args.mode,
         selection_policy=args.selection_policy,
         device=device,
-        dtype=dtype,
         revision=args.revision,
         token=args.token,
         local_files_only=args.local_files_only,

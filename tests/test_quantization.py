@@ -39,6 +39,9 @@ def test_packed_int4_int8_and_embedding_forward_shapes() -> None:
     assert out.shape == (1, 3, 32)
     torch.testing.assert_close(out[0, 1], torch.full((32,), 2.5, dtype=torch.bfloat16))
     torch.testing.assert_close(out[0, 2], torch.full((32,), 2.5, dtype=torch.bfloat16))
+    # Empty input_ids tensor returns cleanly shaped empty embedding tensor
+    out_empty = emb4(torch.zeros((1, 0), dtype=torch.long))
+    assert out_empty.shape == (1, 0, 32)
 
 
 @pytest.mark.parametrize("version", ["v1", "v2"])
@@ -84,6 +87,37 @@ def test_load_packed_w4w8_checkpoint_and_layer_truncation(version: str, tmp_path
     assert loaded_trunc.memory_footprint_mb()["total_bytes"] < loaded.memory_footprint_mb()["total_bytes"]
     res_t = loaded_trunc.route(q, cands)
     assert len(res_t.scores) == 9 and len(res_t.selected_indices) >= 1
+
+
+def test_packed_checkpoint_float16_keeps_fp32_rope_and_missing_set_head_raises(tmp_path: Path) -> None:
+    model_v1 = make_tiny_scry_model(
+        version="v1",
+        num_hidden_layers=12,
+        hidden_size=32,
+        intermediate_size=64,
+        vocab_size=256,
+        seed=89,
+    )
+    qdir = write_test_packed_checkpoint(model_v1, tmp_path / "packed_v1_fp16", group_size=16)
+
+    loaded_fp16 = ScryRouter.from_pretrained(
+        qdir,
+        quantization="auto",
+        dtype=torch.float16,
+        tokenizer=model_v1.tokenizer,
+        local_files_only=True,
+    )
+    rope = loaded_fp16.model.backbone.rotary_emb
+    assert rope.inv_freq.dtype == torch.float32
+
+    with pytest.raises(FileNotFoundError, match="scry_set_head.pt"):
+        ScryRouter.from_pretrained(
+            qdir,
+            quantization="auto",
+            tokenizer=model_v1.tokenizer,
+            local_files_only=True,
+            use_set_head=True,
+        )
 
 
 def test_package_has_zero_dependencies_on_experiment_repos() -> None:

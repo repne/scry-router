@@ -20,6 +20,7 @@ from scry_router.config import (
 from scry_router.model import ScryModel
 from scry_router.quantization import (
     compute_module_storage_bytes,
+    is_quantized_checkpoint_dir,
     load_quantized_checkpoint,
 )
 from scry_router.registry import (
@@ -38,11 +39,20 @@ def compute_bayes_prior_prob(
     pi_cal: float = 0.50,
 ) -> float:
     """Closed-form Bayes base-rate prior adjustment: `logit(p_bayes) = logit(p_cal) + log_odds_shift`."""
+    pi_l = float(pi_live)
+    pi_c = float(pi_cal)
+    if not (0.0 < pi_l < 1.0):
+        raise ValueError(f"pi_live must be strictly in (0, 1), got {pi_live!r}")
+    if not (0.0 < pi_c < 1.0):
+        raise ValueError(f"pi_cal must be strictly in (0, 1), got {pi_cal!r}")
     p = min(max(float(p_cal), 1e-6), 1.0 - 1e-6)
-    lo_live = math.log(float(pi_live) / (1.0 - float(pi_live)))
-    lo_cal = math.log(float(pi_cal) / (1.0 - float(pi_cal)))
+    lo_live = math.log(pi_l / (1.0 - pi_l))
+    lo_cal = math.log(pi_c / (1.0 - pi_c))
     logit_bayes = math.log(p / (1.0 - p)) + (lo_live - lo_cal)
-    return float(1.0 / (1.0 + math.exp(-logit_bayes)))
+    if logit_bayes >= 0.0:
+        return float(1.0 / (1.0 + math.exp(-logit_bayes)))
+    z = math.exp(logit_bayes)
+    return float(z / (1.0 + z))
 
 
 def _compute_operating_decision(
@@ -141,6 +151,9 @@ def _resolve_selected_indices(
         raise ValueError(
             f"Unknown selection_policy={eff_policy!r}; expected one of {VALID_SELECTION_POLICIES}"
         )
+
+    if top_k is not None and int(top_k) < 1:
+        raise ValueError(f"top_k must be >= 1, got {top_k!r}")
 
     if eff_policy == "auto":
         eff_policy = "head1b_f1" if (has_set_head and "set_selected_f1" in raw) else "head1a_dynamic"
@@ -309,9 +322,7 @@ class ScryRouter:
         )
         offline = is_offline_env() if local_files_only is None else bool(local_files_only)
 
-        is_packed_int4_dir = (cdir / "quant_config.json").is_file() and (
-            cdir / "quantized_backbone.safetensors"
-        ).is_file()
+        is_packed_int4_dir = is_quantized_checkpoint_dir(cdir)
 
         eff_quant = quantization
         if eff_quant == "auto":

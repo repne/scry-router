@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple, runtime
 import numpy as np
 
 from scry_router.decoders import (
+    STOPWORDS,
     bm25_tokenize,
     extract_cand_frontier_bridge,
     terms_from_kept,
@@ -58,7 +59,7 @@ class BM25Index:
                 arr_i.append(i)
                 arr_t.append(min(tf, 65535))
 
-        self.avgdl = float(doc_lens.mean()) if self.n_docs else 1.0
+        self.avgdl = max(float(doc_lens.mean()), 1.0) if self.n_docs else 1.0
         self.postings: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
         for term in list(inv_ids.keys()):
             arr_i = inv_ids.pop(term)
@@ -93,7 +94,7 @@ class BM25Index:
         for term, wt in term_weights:
             if wt <= 0.0:
                 continue
-            p = self.postings.get(term)
+            p = self.postings.get(str(term).lower())
             if p is not None:
                 scores[p[0]] += float(wt) * p[1]
         if exclude_ids:
@@ -222,6 +223,10 @@ class MultiHopRetriever:
             raise ValueError(
                 f"expansion_strategy must be 'auto', 'frontier', or 'global', got {expansion_strategy!r}"
             )
+        if int(pool_size) < 1:
+            raise ValueError(f"pool_size must be >= 1, got {pool_size!r}")
+        if int(k_keep) < 1:
+            raise ValueError(f"k_keep must be >= 1, got {k_keep!r}")
         self.router = router
         self.retriever = retriever
         self.pool_size = int(pool_size)
@@ -298,7 +303,7 @@ class MultiHopRetriever:
             strategy = "frontier" if (self.router.version == "v2" or eff_rounds >= 3) else "global"
 
         pool_ids: List[int] = (
-            [int(d) for d in initial_doc_ids[: self.pool_size]]
+            list(dict.fromkeys(int(d) for d in initial_doc_ids))[: self.pool_size]
             if initial_doc_ids is not None
             else self.retriever.search_text(question, k=self.pool_size)
         )
@@ -418,10 +423,18 @@ class MultiHopRetriever:
                     for t, w in route_out.bridge_terms
                     if str(t).strip().lower() not in queried_terms
                 ]
-                top_span = str(route_out.spans[0]["text"]) if route_out.spans else ""
+                raw_span = str(route_out.spans[0]["text"]) if route_out.spans else ""
+                span_novel_toks = [
+                    tok
+                    for tok in bm25_tokenize(raw_span)
+                    if tok not in STOPWORDS and tok not in queried_terms
+                ]
+                top_span = raw_span if span_novel_toks else ""
                 for t, w in kept_t:
                     if float(w) > 0.0:
                         queried_terms.add(str(t).strip().lower())
+                for tok in bm25_tokenize(top_span):
+                    queried_terms.add(tok)
                 hits, q_desc = self._search_anchor(
                     question=question,
                     kept_terms=kept_t,

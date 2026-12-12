@@ -234,3 +234,100 @@ def test_cpu_default_dtype_and_truncation_guardrails(tmp_path: Path) -> None:
     res = h1a_4l.route("Where was Nolan born?", make_sample_candidates(6))
     assert len(res.scores) == 6
 
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_empty_candidate_pools_single_and_batched(version: str) -> None:
+    model = make_tiny_scry_model(version=version, seed=83)
+    router = ScryRouter.from_model(model)
+    cands = make_sample_candidates(6)
+
+    single_empty = router.route("Any question?", [])
+    assert single_empty.selected_indices == []
+    assert single_empty.selected_texts == []
+    assert single_empty.scores == []
+    assert single_empty.p_sufficient == 0.0
+    assert single_empty.stop_search is False
+
+    # All-empty batch must not crash in ScryHeads / LinkSetHead
+    all_empty = router.route_batch(["q1", "q2"], [[], []])
+    assert len(all_empty) == 2
+    for res in all_empty:
+        assert res.selected_indices == []
+        assert res.p_sufficient == 0.0
+        assert res.stop_search is False
+
+    # Mixed empty + non-empty batch must preserve exact parity and never produce bogus set indices
+    ref_non_empty = router.route("Where was Nolan born?", cands)
+    mixed = router.route_batch(
+        ["q_empty_1", "Where was Nolan born?", "q_empty_2"],
+        [[], cands, []],
+        batch_size=3,
+    )
+    assert len(mixed) == 3
+    for empty_res in (mixed[0], mixed[2]):
+        assert empty_res.selected_indices == []
+        assert empty_res.p_sufficient == 0.0
+        assert empty_res.stop_search is False
+        assert "set_selected_f1" not in empty_res.extras
+    assert mixed[1].selected_indices == ref_non_empty.selected_indices
+    torch.testing.assert_close(
+        torch.tensor(mixed[1].scores), torch.tensor(ref_non_empty.scores), atol=1e-4, rtol=1e-4
+    )
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_return_token_scores_without_decode_spans_and_whitespace_cands(version: str) -> None:
+    model = make_tiny_scry_model(version=version, seed=85)
+    router = ScryRouter.from_model(model)
+    cands = make_sample_candidates(5)
+
+    res = router.route(
+        "Where was Nolan born?", cands, decode_spans=False, return_token_scores=True
+    )
+    assert res.bridge_terms == []
+    assert res.spans == []
+    assert "per_cand_token_scores" in res.extras
+    assert len(res.extras["per_cand_token_scores"]) == 5
+
+    res_b = router.route_batch(
+        ["Where was Nolan born?"], [cands], decode_spans=False, return_token_scores=True
+    )[0]
+    assert res_b.bridge_terms == []
+    assert res_b.spans == []
+    assert len(res_b.extras["per_cand_token_scores"]) == 5
+
+    # All-whitespace / empty-string candidates stay finite with no NaNs
+    ws_res = router.route("Any question?", ["", "   "])
+    assert len(ws_res.scores) == 2
+    assert all(torch.isfinite(torch.tensor(ws_res.scores)).tolist())
+    assert len(ws_res.selected_indices) >= 1
+
+
+def test_missing_set_head_raises_and_validation_guardrails(tmp_path: Path) -> None:
+    from scry_router import compute_bayes_prior_prob
+
+    model_v1 = make_tiny_scry_model(version="v1", num_hidden_layers=12, seed=87)
+    ckpt_v1 = write_test_bf16_checkpoint(model_v1, tmp_path / "ckpt_v1_no_set")
+    with pytest.raises(FileNotFoundError, match="scry_set_head.pt"):
+        ScryRouter.from_pretrained(
+            ckpt_v1,
+            device="cpu",
+            tokenizer=model_v1.tokenizer,
+            local_files_only=True,
+            use_set_head=True,
+        )
+
+    for bad_pi in (0.0, 1.0, -0.1, 1.5):
+        with pytest.raises(ValueError, match="pi_live"):
+            compute_bayes_prior_prob(0.5, pi_live=bad_pi)
+        with pytest.raises(ValueError, match="pi_cal"):
+            compute_bayes_prior_prob(0.5, pi_cal=bad_pi)
+
+    # Extreme prior ratio must stay finite without OverflowError
+    p_ext = compute_bayes_prior_prob(1e-6, pi_live=1e-9, pi_cal=1.0 - 1e-9)
+    assert 0.0 <= p_ext <= 1.0
+
+    router = ScryRouter.from_model(model_v1)
+    with pytest.raises(ValueError, match="top_k"):
+        router.route("q", make_sample_candidates(4), selection_policy="top_k", top_k=0)
+

@@ -21,6 +21,14 @@ from scry_router.heads import select_dynamic_k
 from scry_router.set_head import SubsetTables, decode_from_log_probs
 
 
+def _stable_sigmoid(x: float) -> float:
+    if x >= 0.0:
+        z = math.exp(-x)
+        return float(1.0 / (1.0 + z))
+    z = math.exp(x)
+    return float(z / (1.0 + z))
+
+
 def generate_deterministic_permutations(k: int, k_ens: int, seed: int = 42) -> List[List[int]]:
     """Return `k_ens` deterministic candidate permutations of `range(k)`.
 
@@ -327,7 +335,7 @@ class ScryEnsemble:
 
         temp_s = max(float(self.model.heads.suff_temperature.detach().cpu().item()), 1e-3)
         bias_s = float(self.model.heads.suff_bias.detach().cpu().item())
-        p_suff = float(1.0 / (1.0 + math.exp(-(suff_logit_avg + bias_s) / temp_s)))
+        p_suff = _stable_sigmoid((suff_logit_avg + bias_s) / temp_s)
         tau_sel = self.tau_sel
         tau_stop = self.tau_stop
         stop_search = bool(p_suff >= tau_stop)
@@ -525,6 +533,9 @@ class ScryEnsemble:
         for q, cands in zip(questions, candidates_list):
             c_list = list(cands)
             k_c = len(c_list)
+            if k_c == 0:
+                pool_slices.append((0, 0, 0, str(q), []))
+                continue
             eff_k = self.resolve_k_ens(k_c)
             perms = generate_deterministic_permutations(k_c, eff_k, seed=self.seed)
             st = len(flat_q)
@@ -533,20 +544,39 @@ class ScryEnsemble:
                 flat_cands.append([c_list[i] for i in pm])
             pool_slices.append((st, len(flat_q), k_c, str(q), perms))
 
-        flat_preds = self.model.predict_pool_batch(
-            flat_q,
-            flat_cands,
-            bm25=bm25,
-            cand_bi_use_flex=eff_flex,
-            batch_size=max(1, int(batch_size)),
-            decode_spans=decode_spans,
-            ada_cfg=ada_cfg,
-            glr_cfg=glr_cfg,
-            bridge_anchor_mode=bridge_anchor_mode,
-            return_token_scores=decode_spans,
+        flat_preds = (
+            self.model.predict_pool_batch(
+                flat_q,
+                flat_cands,
+                bm25=bm25,
+                cand_bi_use_flex=eff_flex,
+                batch_size=max(1, int(batch_size)),
+                decode_spans=decode_spans,
+                ada_cfg=ada_cfg,
+                glr_cfg=glr_cfg,
+                bridge_anchor_mode=bridge_anchor_mode,
+                return_token_scores=decode_spans,
+            )
+            if flat_q
+            else []
         )
         out: List[Dict[str, Any]] = []
         for st, ed, k_c, q_str, perms in pool_slices:
+            if k_c == 0:
+                out.append(
+                    {
+                        "scores": [],
+                        "probs": [],
+                        "selected_dynamic": [],
+                        "p_sufficient": 0.0,
+                        "suff_logit": -1e4,
+                        "stop_search": False,
+                        "bridge_terms": [],
+                        "spans": [],
+                        "k_ens": 0,
+                    }
+                )
+                continue
             out.append(
                 self._aggregate_perm_preds(
                     question=q_str,

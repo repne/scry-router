@@ -363,6 +363,15 @@ def decode_from_log_probs(
     subset_valid = subset_valid.to(device=t_dev)
     pi = pi.to(device=t_dev)
     slot_valid = slot_valid.to(device=t_dev)
+    if not bool(subset_valid.any()):
+        return {
+            "top8_indices": [],
+            "set_selected_by_k": {},
+            "set_selected_f1": [],
+            "set_selected_f2": [],
+            "set_selected_map": [],
+            "set_top_subsets": [],
+        }
     lp = log_probs.float().masked_fill(~subset_valid, float("-inf"))
     probs = torch.softmax(lp, dim=-1)
     pi_list = [int(x) for x in pi.tolist()]

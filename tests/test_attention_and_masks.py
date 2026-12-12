@@ -10,11 +10,17 @@ import torch
 from scry_router.attention import (
     TailAttentionCollector,
     build_cand_bi_4d_mask,
+    build_cand_bi_attention_mapping,
     discover_qwen35_full_attn_layers,
     renormalize_tail_attention,
 )
-from scry_router.decoders import decode_glr_viterbi_span_multi
-from scry_router.heads import compute_head_distribution_stats, pool_candidates_top_m
+from scry_router.decoders import (
+    decode_glr_viterbi_span_multi,
+    extract_adasparse_kept,
+    extract_cand_frontier_bridge,
+)
+from scry_router.heads import ScryHeads, compute_head_distribution_stats, pool_candidates_top_m
+from scry_router.set_head import SubsetTables, decode_from_log_probs
 from tests.conftest import make_tiny_qwen35_lm
 
 
@@ -151,3 +157,79 @@ def test_vectorized_heads_and_numpy_glr_exact_parity() -> None:
     p_best, a_best, b_best, val = decode_glr_viterbi_span_multi([a0, a1], max_span_len=6)
     assert (p_best, a_best, b_best) == (1, 12, 15)
     assert val > 0.0
+
+
+def test_cand_bi_flex_falls_back_cleanly_on_short_sequences() -> None:
+    # Sequences shorter than FlexAttention BLOCK_SIZE=128 must use the dense 4D mask
+    # (prevents Inductor decode-kernel crashes on short CUDA pools).
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    t2c = torch.full((1, 48), -1, dtype=torch.long, device=dev)
+    t2c[:, 6:36] = 0
+    qs = torch.tensor([36], dtype=torch.long, device=dev)
+    am = torch.ones((1, 48), dtype=torch.long, device=dev)
+    mapping = build_cand_bi_attention_mapping(
+        token_to_cand=t2c,
+        query_starts=qs,
+        attention_mask_2d=am,
+        dtype=torch.bfloat16,
+        attn_implementation="sdpa",
+        use_flex=True,
+    )
+    assert isinstance(mapping["full_attention"], torch.Tensor)
+    assert mapping["full_attention"].shape == (1, 1, 48, 48)
+
+
+def test_unicode_casefold_length_change_preserves_decoder_offsets() -> None:
+    # Turkish capital 'İ' (U+0130, len 1) expands to 'i\u0307' (len 2) under .lower().
+    # Multiple 'İ' characters previously shifted character offsets past the true token spans.
+    txt = "\u0130 \u0130 \u0130 \u0130 Zorblax Aurelia"
+    words = txt.split()
+    spans = []
+    pos = 0
+    for w in words:
+        s = txt.index(w, pos)
+        spans.append((s, s + len(w)))
+        pos = s + len(w)
+
+    attn = np.array([0.01, 0.01, 0.01, 0.01, 0.90, 0.06], dtype=np.float32)
+    kept, _, _ = extract_adasparse_kept("Which city?", [txt], [spans], [attn], w_right=0)
+    assert kept and kept[0][0] == "zorblax"
+
+    # Also verify length mismatch len(c_spans) > len(w_vec) does not raise IndexError
+    kept_short, _, _ = extract_adasparse_kept("Which city?", [txt], [spans], [attn[:5]], w_right=0)
+    assert kept_short and kept_short[0][0] == "zorblax"
+
+    # And frontier hard-masking respects exact offsets after expanding Unicode chars
+    logits = np.array([0.1, 0.1, 0.1, 0.1, 8.0, 5.0], dtype=np.float32)
+    kept_f, span_f = extract_cand_frontier_bridge(
+        txt, spans, logits, queried_terms={"zorblax"}, question="Which city?"
+    )
+    assert all(w != "zorblax" for w, _ in kept_f)
+    assert any(w == "aurelia" for w, _ in kept_f)
+    assert "aurelia" in span_f.lower()
+
+
+def test_empty_heads_and_set_head_decode_guardrails() -> None:
+    heads = ScryHeads(hidden_size=16, num_full_layers=2, num_heads_per_layer=2)
+    r = torch.zeros((2, 4, 10), dtype=torch.float32)
+    h_suff = torch.randn((2, 16), dtype=torch.float32)
+    cand_mask = torch.zeros((2, 10), dtype=torch.bool)
+    cand_valid = torch.zeros((2, 0), dtype=torch.bool)
+    out = heads(r, h_suff, cand_mask, cand_spans=[[], []], cand_valid_mask=cand_valid)
+    assert out.cand_scores.shape == (2, 0)
+    assert out.member_probs.shape == (2, 0)
+    assert torch.isfinite(out.suff_probs).all()
+
+    tables = SubsetTables(m=8, max_size=4)
+    dec = decode_from_log_probs(
+        log_probs=torch.full((tables.n_subsets,), -1e4),
+        subset_valid=torch.zeros((tables.n_subsets,), dtype=torch.bool),
+        pi=torch.zeros((8,), dtype=torch.long),
+        slot_valid=torch.zeros((8,), dtype=torch.bool),
+        tables=tables,
+    )
+    assert dec["top8_indices"] == []
+    assert dec["set_selected_f1"] == []
+    assert dec["set_selected_f2"] == []
+    assert dec["set_selected_map"] == []
+    assert dec["set_selected_by_k"] == {}

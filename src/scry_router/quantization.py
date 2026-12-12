@@ -105,15 +105,16 @@ def dequantize_int4_asym(
         out = torch.empty((out_features, in_features), dtype=torch.bfloat16, device=qweight.device)
         block_groups = 128
         grid = ((total_groups + block_groups - 1) // block_groups,)
-        _unpack_int4_asym_kernel[grid](
-            qweight,
-            scales,
-            zeros,
-            out,
-            total_groups,
-            half_g=half_g,
-            BLOCK_GROUPS=block_groups,
-        )
+        with torch.cuda.device(qweight.device):
+            _unpack_int4_asym_kernel[grid](
+                qweight,
+                scales,
+                zeros,
+                out,
+                total_groups,
+                half_g=half_g,
+                BLOCK_GROUPS=block_groups,
+            )
         return out
 
     lo = (qweight & 0x0F).to(out_dtype)
@@ -235,6 +236,8 @@ class PackedInt4Embedding(nn.Module):
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         orig_shape = input_ids.shape
         flat = input_ids.reshape(-1)
+        if flat.numel() == 0:
+            return self.scales.new_empty((*orig_shape, self.embedding_dim))
         qw_sel = self.qweight.index_select(0, flat)
         sc_sel = self.scales.index_select(0, flat)
         zr_sel = self.zeros.index_select(0, flat)
@@ -242,10 +245,11 @@ class PackedInt4Embedding(nn.Module):
             qw_sel, sc_sel, zr_sel, out_dtype=self.scales.dtype, use_triton=False
         )
         if self.sentinel_ids.numel() > 0:
-            for idx_i in range(int(self.sentinel_ids.numel())):
-                mask = flat == self.sentinel_ids[idx_i]
-                if bool(mask.any()):
-                    out[mask] = self.sentinel_weights[idx_i].to(dtype=out.dtype)
+            eq = flat.unsqueeze(-1) == self.sentinel_ids.unsqueeze(0)
+            hit = eq.any(dim=-1)
+            s_idx = eq.to(torch.int64).argmax(dim=-1)
+            s_emb = self.sentinel_weights.index_select(0, s_idx).to(dtype=out.dtype)
+            out = torch.where(hit.unsqueeze(-1), s_emb, out)
         return out.view(*orig_shape, self.embedding_dim)
 
 
@@ -302,6 +306,20 @@ def compute_module_storage_bytes(module: nn.Module) -> Dict[str, Any]:
         "quant_buffer_mb": round(quant_bytes / (1024.0 * 1024.0), 3),
         "unquant_mb": round(unquant_bytes / (1024.0 * 1024.0), 3),
     }
+
+
+def is_quantized_checkpoint_dir(ckpt_dir: str | Path) -> bool:
+    """Return True if `ckpt_dir` contains a packed `quant_config.json` and its weights file."""
+    cdir = Path(ckpt_dir)
+    qcfg_path = cdir / "quant_config.json"
+    if not qcfg_path.is_file():
+        return False
+    try:
+        qcfg = json.loads(qcfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    weights_file = str(qcfg.get("weights_file") or "quantized_backbone.safetensors")
+    return (cdir / weights_file).is_file()
 
 
 def _truncate_hf_text_config(hf_cfg: Any, num_layers: int) -> None:
@@ -406,18 +424,6 @@ def load_quantized_checkpoint(
         _set_submodule(backbone, mod_name, q_mod)
 
     lm.to_empty(device="cpu")
-    for mod in backbone.modules():
-        if hasattr(mod, "inv_freq") and hasattr(mod, "config"):
-            fresh_rope = type(mod)(mod.config)
-            mod.register_buffer("inv_freq", fresh_rope.inv_freq.detach().clone(), persistent=False)
-            if hasattr(mod, "original_inv_freq") and hasattr(fresh_rope, "original_inv_freq"):
-                mod.register_buffer(
-                    "original_inv_freq",
-                    fresh_rope.original_inv_freq.detach().clone(),
-                    persistent=False,
-                )
-            if hasattr(mod, "attention_scaling") and hasattr(fresh_rope, "attention_scaling"):
-                mod.attention_scaling = fresh_rope.attention_scaling
 
     state_dict = load_file(str(cdir / qcfg["weights_file"]), device="cpu")
     if num_layers is not None:
@@ -438,12 +444,32 @@ def load_quantized_checkpoint(
     if eff_dtype != torch.bfloat16:
         lm = lm.to(dtype=eff_dtype)
 
+    # Re-initialize non-persistent fp32 RoPE buffers after any dtype cast so float16 never
+    # downcasts `inv_freq` / `original_inv_freq`.
+    for mod in backbone.modules():
+        if hasattr(mod, "inv_freq") and hasattr(mod, "config"):
+            fresh_rope = type(mod)(mod.config)
+            mod.register_buffer("inv_freq", fresh_rope.inv_freq.detach().clone(), persistent=False)
+            if hasattr(mod, "original_inv_freq") and hasattr(fresh_rope, "original_inv_freq"):
+                mod.register_buffer(
+                    "original_inv_freq",
+                    fresh_rope.original_inv_freq.detach().clone(),
+                    persistent=False,
+                )
+            if hasattr(mod, "attention_scaling") and hasattr(fresh_rope, "attention_scaling"):
+                mod.attention_scaling = fresh_rope.attention_scaling
+
     model = ScryModel(lm, tokenizer, cfg)
     heads_state = torch.load(cdir / "scry_heads.pt", map_location="cpu", weights_only=True)
     load_scry_heads_state(model.heads, heads_state, source_desc=str(cdir))
 
     set_head_p = cdir / "scry_set_head.pt"
-    if model.set_head is not None and set_head_p.is_file():
+    if model.set_head is not None:
+        if not set_head_p.is_file():
+            raise FileNotFoundError(
+                f"Checkpoint {cdir} has use_set_head=True but 'scry_set_head.pt' is missing. "
+                "Pass use_set_head=False to load in Head-1A-only mode."
+            )
         sh_state = torch.load(set_head_p, map_location="cpu", weights_only=True)
         load_set_head_state(model.set_head, sh_state, source_desc=str(cdir))
 

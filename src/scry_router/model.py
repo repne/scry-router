@@ -177,12 +177,10 @@ class ScryModel(nn.Module):
             token=token,
             local_files_only=local_files_only,
         )
-        offline = is_offline_env() if local_files_only is None else bool(local_files_only)
-        if (ckpt_dir / "quant_config.json").is_file() and (
-            ckpt_dir / "quantized_backbone.safetensors"
-        ).is_file():
-            from scry_router.quantization import load_quantized_checkpoint
+        from scry_router.quantization import is_quantized_checkpoint_dir, load_quantized_checkpoint
 
+        offline = is_offline_env() if local_files_only is None else bool(local_files_only)
+        if is_quantized_checkpoint_dir(ckpt_dir):
             return load_quantized_checkpoint(
                 ckpt_dir,
                 device=device,
@@ -292,6 +290,22 @@ class ScryModel(nn.Module):
                 return_token_scores=return_token_scores,
             )
 
+    @staticmethod
+    def _empty_pool_result(return_token_scores: bool = False) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "scores": [],
+            "probs": [],
+            "selected_dynamic": [],
+            "p_sufficient": 0.0,
+            "suff_logit": -1e4,
+            "stop_search": False,
+            "bridge_terms": [],
+            "spans": [],
+        }
+        if return_token_scores:
+            out["per_cand_token_scores"] = {}
+        return out
+
     def _predict_pool_impl(
         self,
         question: str,
@@ -317,16 +331,7 @@ class ScryModel(nn.Module):
         k_count = len(candidates)
 
         if k_count == 0:
-            return {
-                "scores": [],
-                "probs": [],
-                "selected_dynamic": [],
-                "p_sufficient": 0.0,
-                "suff_logit": -1e4,
-                "stop_search": False,
-                "bridge_terms": [],
-                "spans": [],
-            }
+            return self._empty_pool_result(return_token_scores=return_token_scores)
 
         if use_bidir and k_count >= 1:
             packed_fwd = self.packer.pack_inference(question, candidates, perm=list(range(k_count)))
@@ -450,7 +455,7 @@ class ScryModel(nn.Module):
             "spans": [],
         }
 
-        if decode_spans:
+        if decode_spans or return_token_scores:
             top4_anchors = sorted(range(k_count), key=lambda i: (-scores[i], i))[: min(4, k_count)]
             anchor_cands = top4_anchors if eff_anchor_mode == "top4" else list(selected_dynamic)
             target_cands = list(range(k_count)) if return_token_scores else anchor_cands
@@ -481,18 +486,19 @@ class ScryModel(nn.Module):
                     )
                     cs_map[c_idx] = packed.cand_char_spans[c_idx]
 
-            kept_terms, spans = self._decode_head3_anchors(
-                question=question,
-                anchor_cands=anchor_cands,
-                sel_texts=[packed.cand_texts[int(c)] for c in anchor_cands],
-                sel_cs_list=[cs_map[int(c)] for c in anchor_cands],
-                sel_span_chunks=[span_chunks_map[int(c)] for c in anchor_cands],
-                bm25=bm25,
-                ada_cfg=ada_cfg,
-                glr_cfg=glr_cfg,
-            )
-            out_dict["bridge_terms"] = kept_terms
-            out_dict["spans"] = spans
+            if decode_spans:
+                kept_terms, spans = self._decode_head3_anchors(
+                    question=question,
+                    anchor_cands=anchor_cands,
+                    sel_texts=[packed.cand_texts[int(c)] for c in anchor_cands],
+                    sel_cs_list=[cs_map[int(c)] for c in anchor_cands],
+                    sel_span_chunks=[span_chunks_map[int(c)] for c in anchor_cands],
+                    bm25=bm25,
+                    ada_cfg=ada_cfg,
+                    glr_cfg=glr_cfg,
+                )
+                out_dict["bridge_terms"] = kept_terms
+                out_dict["spans"] = spans
             if return_token_scores:
                 out_dict["per_cand_token_scores"] = {
                     int(c): {
@@ -685,19 +691,26 @@ class ScryModel(nn.Module):
         with self._forward_lock:
             self.eval()
             dev = self.device
-            packed_all = [
-                self.packer.pack_inference(str(q), cands)
-                for q, cands in zip(questions, candidates_list)
-            ]
-            order = sorted(range(n), key=lambda i: (len(packed_all[i].input_ids), i))
             results: List[Optional[Dict[str, Any]]] = [None] * n
+            non_empty_indices: List[int] = []
+            packed_by_idx: Dict[int, Any] = {}
+            for i, (q, cands) in enumerate(zip(questions, candidates_list)):
+                if len(cands) == 0:
+                    results[i] = self._empty_pool_result(return_token_scores=return_token_scores)
+                else:
+                    non_empty_indices.append(i)
+                    packed_by_idx[i] = self.packer.pack_inference(str(q), cands)
+
+            order = sorted(
+                non_empty_indices, key=lambda i: (len(packed_by_idx[i].input_ids), i)
+            )
             bs = max(1, int(batch_size))
             tau_sel = float(self.heads.tau_sel.detach().cpu().item())
             tau_stop = float(self.heads.tau_stop.detach().cpu().item())
 
-            for st in range(0, n, bs):
+            for st in range(0, len(order), bs):
                 chunk_idx = order[st : st + bs]
-                chunk_packed = [packed_all[i] for i in chunk_idx]
+                chunk_packed = [packed_by_idx[i] for i in chunk_idx]
                 batch = collate_packed_pools(chunk_packed, pad_token_id=self.pad_token_id)
 
                 input_ids = batch["input_ids"].to(dev)
@@ -759,7 +772,9 @@ class ScryModel(nn.Module):
                 suff_probs_cpu = head_out.suff_probs.detach().float().cpu()
                 suff_logits_cpu = head_out.suff_logits.detach().float().cpu()
                 span_logits_cpu = (
-                    head_out.span_logits.detach().float().cpu() if decode_spans else None
+                    head_out.span_logits.detach().float().cpu()
+                    if (decode_spans or return_token_scores)
+                    else None
                 )
 
                 for row_b, orig_i in enumerate(chunk_idx):
@@ -786,7 +801,7 @@ class ScryModel(nn.Module):
                         "bridge_terms": [],
                         "spans": [],
                     }
-                    if decode_spans and span_logits_cpu is not None:
+                    if (decode_spans or return_token_scores) and span_logits_cpu is not None:
                         span_row = span_logits_cpu[row_b]
                         top4_anchors = sorted(range(k_i), key=lambda j: (-scores[j], j))[
                             : min(4, k_i)
@@ -803,18 +818,19 @@ class ScryModel(nn.Module):
                                 if e_idx > s_idx
                                 else torch.zeros((0,), dtype=torch.float32)
                             )
-                        kept_terms, spans = self._decode_head3_anchors(
-                            question=str(questions[orig_i]),
-                            anchor_cands=anchor_cands,
-                            sel_texts=[pk.cand_texts[int(c)] for c in anchor_cands],
-                            sel_cs_list=[pk.cand_char_spans[int(c)] for c in anchor_cands],
-                            sel_span_chunks=[span_chunks_map[int(c)] for c in anchor_cands],
-                            bm25=bm25,
-                            ada_cfg=ada_cfg,
-                            glr_cfg=glr_cfg,
-                        )
-                        out_dict["bridge_terms"] = kept_terms
-                        out_dict["spans"] = spans
+                        if decode_spans:
+                            kept_terms, spans = self._decode_head3_anchors(
+                                question=str(questions[orig_i]),
+                                anchor_cands=anchor_cands,
+                                sel_texts=[pk.cand_texts[int(c)] for c in anchor_cands],
+                                sel_cs_list=[pk.cand_char_spans[int(c)] for c in anchor_cands],
+                                sel_span_chunks=[span_chunks_map[int(c)] for c in anchor_cands],
+                                bm25=bm25,
+                                ada_cfg=ada_cfg,
+                                glr_cfg=glr_cfg,
+                            )
+                            out_dict["bridge_terms"] = kept_terms
+                            out_dict["spans"] = spans
                         if return_token_scores:
                             out_dict["per_cand_token_scores"] = {
                                 int(c): {
@@ -895,7 +911,12 @@ class ScryModel(nn.Module):
         load_scry_heads_state(model.heads, heads_state, source_desc=str(cdir))
 
         set_head_p = cdir / "scry_set_head.pt"
-        if model.set_head is not None and set_head_p.is_file():
+        if model.set_head is not None:
+            if not set_head_p.is_file():
+                raise FileNotFoundError(
+                    f"Checkpoint {cdir} has use_set_head=True but 'scry_set_head.pt' is missing. "
+                    "Pass use_set_head=False to load in Head-1A-only mode."
+                )
             sh_state = torch.load(set_head_p, map_location="cpu", weights_only=True)
             load_set_head_state(model.set_head, sh_state, source_desc=str(cdir))
 
