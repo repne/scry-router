@@ -331,3 +331,87 @@ def test_missing_set_head_raises_and_validation_guardrails(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="top_k"):
         router.route("q", make_sample_candidates(4), selection_policy="top_k", top_k=0)
 
+
+def test_single_and_mixed_hop_calibration_profiles_and_card_bias_override() -> None:
+    from scry_router import ScryEnsemble
+    from scry_router.config import MIXED_1HOP_SINGLETON_BIAS_FLOOR, SINGLE_HOP_SINGLETON_BIAS_FLOOR
+
+    model = make_tiny_scry_model(version="v2", seed=101)
+    # Mimic shipped v2 checkpoint calibration (set_card_bias[0] = -6.0 from multi-hop tune)
+    saved_bias = [-6.0, 0.0, 0.76, 6.0]
+    with torch.no_grad():
+        model.set_head.set_card_bias.copy_(torch.tensor(saved_bias, dtype=torch.float32))
+        # Set tau_sel high so only 0/1 candidates exceed it, exercising min_dynamic_k=1 vs 2
+        model.heads.tau_sel.fill_(0.9999)
+
+    cands = make_sample_candidates(6)
+    q = "Where was Christopher Nolan born?"
+
+    router = ScryRouter.from_model(model)
+    assert router.set_card_bias == pytest.approx(saved_bias)
+
+    # Default keeps min_dynamic_k=2 for head1a_dynamic and original [-6, 0, 0.76, 6]
+    out_def_1a = router.route(q, cands, selection_policy="head1a_dynamic")
+    assert len(out_def_1a.selected_indices) == 2
+
+    # mixed_1hop lifts min_dynamic_k to 1 and lifts set_card_bias[0] without mutating model weights
+    out_mix_1a = router.route(
+        q, cands, selection_policy="head1a_dynamic", calibration_profile="mixed_1hop"
+    )
+    assert len(out_mix_1a.selected_indices) == 1
+    assert model.set_card_bias == pytest.approx(saved_bias)
+
+    # Router-level profile sets effective set_card_bias cleanly without mutating model.set_card_bias
+    router_mixed = ScryRouter.from_model(model, calibration_profile="mixed_1hop")
+    assert router_mixed.set_card_bias == pytest.approx(
+        [MIXED_1HOP_SINGLETON_BIAS_FLOOR, 0.0, 0.76, 6.0]
+    )
+    assert model.set_card_bias == pytest.approx(saved_bias)
+
+    router_1h = ScryRouter.from_model(model, calibration_profile="single_hop")
+    assert router_1h.set_card_bias == pytest.approx(
+        [SINGLE_HOP_SINGLETON_BIAS_FLOOR, 0.0, 0.76, 6.0]
+    )
+    assert model.set_card_bias == pytest.approx(saved_bias)
+
+    # Verify singleton probability strictly increases: default (-6.0) < mixed_1hop (-0.93) < single_hop (0.0)
+    def _singleton_mass(res) -> float:
+        return sum(s["prob"] for s in res.extras["set_top_subsets"] if len(s["cands"]) == 1)
+
+    out_def = router.route(q, cands, selection_policy="head1b_map")
+    out_mix = router_mixed.route(q, cands, selection_policy="head1b_map")
+    out_1h_prof = router_1h.route(q, cands, selection_policy="head1b_map")
+    assert _singleton_mass(out_def) < _singleton_mass(out_mix) < _singleton_mass(out_1h_prof)
+
+    # Explicit set_card_bias favoring |S|=1 forces singleton MAP selection in route, route_batch, and ensemble
+    strong_1h = [20.0, 0.0, 0.0, 0.0]
+    out_1h = router.route(q, cands, selection_policy="head1b_map", set_card_bias=strong_1h)
+    assert len(out_1h.selected_indices) == 1
+    assert all(len(s["cands"]) == 1 for s in out_1h.extras["set_top_subsets"])
+    assert model.set_card_bias == pytest.approx(saved_bias)
+
+    out_1h_batch = router.route_batch(
+        [q], [cands], selection_policy="head1b_map", set_card_bias=strong_1h
+    )[0]
+    assert out_1h_batch.selected_indices == out_1h.selected_indices
+
+    ens = ScryEnsemble(router_1h, k_ens=2, seed=42)
+    out_ens = ens.predict_pool(q, cands, set_card_bias=strong_1h)
+    assert len(out_ens["set_selected_map"]) == 1
+    assert len(out_ens["selected_dynamic"]) == 1
+
+    # set_calibration_profile updates router defaults safely
+    router.set_calibration_profile("single_hop")
+    assert router.calibration_profile == "single_hop"
+    assert router.set_card_bias[0] == pytest.approx(0.0)
+    router.set_calibration_profile("default")
+    assert router.set_card_bias == pytest.approx(saved_bias)
+
+    # Validation guardrails
+    with pytest.raises(ValueError, match="calibration_profile"):
+        ScryRouter.from_model(model, calibration_profile="invalid")
+    with pytest.raises(ValueError, match="length 4"):
+        router.route(q, cands, set_card_bias=[0.0, 0.0])
+    with pytest.raises(ValueError, match="finite"):
+        router.route(q, cands, set_card_bias=[float("nan"), 0.0, 0.0, 0.0])
+

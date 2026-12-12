@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional, Sequence
 import torch
 
 from scry_router.config import (
+    VALID_CALIBRATION_PROFILES,
     VALID_OPERATING_POINTS,
     VALID_QUANTIZATIONS,
     VALID_ROUTER_MODES,
@@ -134,12 +135,18 @@ def _cmd_route(args: argparse.Namespace) -> int:
     if not question:
         raise ValueError("A non-empty --question (or 'question' key in input JSON) is required.")
 
+    parsed_card_bias = None
+    if args.set_card_bias is not None:
+        parsed_card_bias = [float(x.strip()) for x in str(args.set_card_bias).split(",") if x.strip()]
+
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     router = ScryRouter.from_pretrained(
         args.checkpoint,
         quantization=args.quantization,
         mode=args.mode,
         selection_policy=args.selection_policy,
+        calibration_profile=args.calibration_profile,
+        set_card_bias=parsed_card_bias,
         device=device,
         revision=args.revision,
         token=args.token,
@@ -195,6 +202,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_route.add_argument("--quantization", choices=VALID_QUANTIZATIONS, default="auto")
     p_route.add_argument("--mode", choices=VALID_ROUTER_MODES, default="fast")
     p_route.add_argument("--selection-policy", choices=VALID_SELECTION_POLICIES, default="auto")
+    p_route.add_argument(
+        "--calibration-profile",
+        choices=VALID_CALIBRATION_PROFILES,
+        default="default",
+        help="Runtime cardinality workaround ('default', 'mixed_1hop', or 'single_hop').",
+    )
+    p_route.add_argument(
+        "--set-card-bias",
+        default=None,
+        help="Optional comma-separated 4-float override for Head-1B set_card_bias (e.g. '-0.93,0.0,0.76,6.0').",
+    )
     p_route.add_argument("--operating-point", choices=VALID_OPERATING_POINTS, default="id_tau_stop")
     p_route.add_argument("--top-k", type=int, default=None)
     p_route.add_argument("--num-layers", type=int, default=None, help="Truncate top backbone layers (e.g. 24 or 28).")

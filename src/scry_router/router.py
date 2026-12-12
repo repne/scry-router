@@ -12,10 +12,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from scry_router.config import (
+    VALID_CALIBRATION_PROFILES,
     VALID_OPERATING_POINTS,
     VALID_QUANTIZATIONS,
     VALID_ROUTER_MODES,
     VALID_SELECTION_POLICIES,
+    resolve_calibration_overrides,
 )
 from scry_router.model import ScryModel
 from scry_router.quantization import (
@@ -211,6 +213,8 @@ class ScryRouter:
         quantization: str = "none",
         mode: str = "fast",
         selection_policy: str = "auto",
+        calibration_profile: str = "default",
+        set_card_bias: Optional[Sequence[float]] = None,
         quant_meta: Optional[Dict[str, Any]] = None,
         source_dir: Optional[str | Path] = None,
     ) -> None:
@@ -222,12 +226,29 @@ class ScryRouter:
             raise ValueError(
                 f"Unknown selection_policy={selection_policy!r}; expected one of {VALID_SELECTION_POLICIES}"
             )
+        if calibration_profile not in VALID_CALIBRATION_PROFILES:
+            raise ValueError(
+                f"Unknown calibration_profile={calibration_profile!r}; "
+                f"expected one of {VALID_CALIBRATION_PROFILES}"
+            )
+        # Validate override early so invalid length/NaN fails at construction time.
+        resolve_calibration_overrides(
+            model.set_card_bias,
+            calibration_profile=calibration_profile,
+            set_card_bias=set_card_bias,
+            default_min_dynamic_k=model.config.min_dynamic_k,
+            max_size=model.set_head.max_size if model.set_head is not None else model.config.set_max_size,
+        )
 
         self.model: ScryModel = model
         self.model.eval()
         self.quantization: str = str(quantization)
         self.mode: str = str(mode)
         self.selection_policy: str = str(selection_policy)
+        self.calibration_profile: str = str(calibration_profile)
+        self.set_card_bias_override: Optional[List[float]] = (
+            [float(x) for x in set_card_bias] if set_card_bias is not None else None
+        )
         self.quant_meta: Dict[str, Any] = dict(quant_meta or {})
         self.source_dir: Optional[str] = str(source_dir) if source_dir is not None else None
         self.model.bidir_ensemble = self.mode == "order_invariant"
@@ -267,6 +288,8 @@ class ScryRouter:
         model: ScryModel,
         mode: str = "fast",
         selection_policy: str = "auto",
+        calibration_profile: str = "default",
+        set_card_bias: Optional[Sequence[float]] = None,
     ) -> "ScryRouter":
         """Wrap an existing in-memory `ScryModel`."""
         return cls(
@@ -274,6 +297,8 @@ class ScryRouter:
             quantization="none",
             mode=mode,
             selection_policy=selection_policy,
+            calibration_profile=calibration_profile,
+            set_card_bias=set_card_bias,
         )
 
     @classmethod
@@ -284,6 +309,8 @@ class ScryRouter:
         quantization: str = "auto",
         mode: str = "fast",
         selection_policy: str = "auto",
+        calibration_profile: str = "default",
+        set_card_bias: Optional[Sequence[float]] = None,
         device: Optional[torch.device | str] = None,
         dtype: Optional[torch.dtype] = None,
         revision: Optional[str] = None,
@@ -298,6 +325,10 @@ class ScryRouter:
 
         Args:
             path_or_model: Preset alias (`"v1-0.8b-w4w8"`, `"v2-0.8b"`, `"v2-4b"`), HF repo ID, or directory.
+            calibration_profile: Runtime cardinality calibration workaround (`"default"`,
+                `"mixed_1hop"`, or `"single_hop"`). Lifts Head-1B's `-6.0` singleton floor
+                and allows `min_dynamic_k=1` without mutating checkpoint weights.
+            set_card_bias: Optional explicit 4-float override for Head-1B `set_card_bias`.
             num_layers: Optional top-layer truncation (e.g. `24` or `28` on a 32-layer 4B checkpoint)
                 to drop upper transformer layers before moving weights to GPU.
             use_set_head: Optional override (`False` chops Head 1B and routes with Head 1A only).
@@ -311,6 +342,11 @@ class ScryRouter:
         if selection_policy not in VALID_SELECTION_POLICIES:
             raise ValueError(
                 f"Unknown selection_policy={selection_policy!r}; expected one of {VALID_SELECTION_POLICIES}"
+            )
+        if calibration_profile not in VALID_CALIBRATION_PROFILES:
+            raise ValueError(
+                f"Unknown calibration_profile={calibration_profile!r}; "
+                f"expected one of {VALID_CALIBRATION_PROFILES}"
             )
 
         cdir = resolve_checkpoint_path(
@@ -349,6 +385,8 @@ class ScryRouter:
                 quantization="int4",
                 mode=mode,
                 selection_policy=selection_policy,
+                calibration_profile=calibration_profile,
+                set_card_bias=set_card_bias,
                 quant_meta=qmeta,
                 source_dir=cdir,
             )
@@ -373,6 +411,8 @@ class ScryRouter:
             quantization="none",
             mode=mode,
             selection_policy=selection_policy,
+            calibration_profile=calibration_profile,
+            set_card_bias=set_card_bias,
             source_dir=cdir,
         )
 
@@ -414,7 +454,47 @@ class ScryRouter:
 
     @property
     def set_card_bias(self) -> List[float]:
-        return self.model.set_card_bias
+        """Effective Head-1B `set_card_bias` accounting for the active `calibration_profile` / override."""
+        override, _ = resolve_calibration_overrides(
+            self.model.set_card_bias,
+            calibration_profile=self.calibration_profile,
+            set_card_bias=self.set_card_bias_override,
+            default_min_dynamic_k=self.model.config.min_dynamic_k,
+            max_size=(
+                self.model.set_head.max_size
+                if self.model.set_head is not None
+                else self.model.config.set_max_size
+            ),
+        )
+        return list(override) if override is not None else self.model.set_card_bias
+
+    def set_calibration_profile(
+        self,
+        calibration_profile: str = "default",
+        set_card_bias: Optional[Sequence[float]] = None,
+    ) -> "ScryRouter":
+        """Configure the default runtime calibration profile / `set_card_bias` override (thread-safe)."""
+        resolve_calibration_overrides(
+            self.model.set_card_bias,
+            calibration_profile=calibration_profile,
+            set_card_bias=set_card_bias,
+            default_min_dynamic_k=self.model.config.min_dynamic_k,
+            max_size=(
+                self.model.set_head.max_size
+                if self.model.set_head is not None
+                else self.model.config.set_max_size
+            ),
+        )
+        lock = getattr(self.model, "_forward_lock", None)
+        bias_list = [float(x) for x in set_card_bias] if set_card_bias is not None else None
+        if lock is not None:
+            with lock:
+                self.calibration_profile = str(calibration_profile)
+                self.set_card_bias_override = bias_list
+        else:
+            self.calibration_profile = str(calibration_profile)
+            self.set_card_bias_override = bias_list
+        return self
 
     def memory_footprint_mb(self) -> Dict[str, Any]:
         """Return deduplicated in-memory parameter + buffer footprint (MB)."""
@@ -506,6 +586,8 @@ class ScryRouter:
         operating_point: str = "id_tau_stop",
         mode: Optional[str] = None,
         selection_policy: Optional[str] = None,
+        calibration_profile: Optional[str] = None,
+        set_card_bias: Optional[Sequence[float]] = None,
         top_k: Optional[int] = None,
         ada_cfg: Optional[Dict[str, Any]] = None,
         glr_cfg: Optional[Dict[str, Any]] = None,
@@ -521,6 +603,14 @@ class ScryRouter:
         if eff_mode not in VALID_ROUTER_MODES:
             raise ValueError(f"Unknown mode={eff_mode!r}; expected one of {VALID_ROUTER_MODES}")
         eff_policy = self.selection_policy if selection_policy is None else str(selection_policy)
+        eff_cal_profile = (
+            self.calibration_profile if calibration_profile is None else str(calibration_profile)
+        )
+        eff_card_bias = (
+            self.set_card_bias_override
+            if (set_card_bias is None and calibration_profile is None)
+            else set_card_bias
+        )
         use_bidir = eff_mode == "order_invariant"
 
         cand_texts = [extract_candidate_text(c) for c in candidates]
@@ -535,6 +625,8 @@ class ScryRouter:
             decode_spans=decode_spans,
             bridge_anchor_mode=bridge_anchor_mode,
             return_token_scores=return_token_scores,
+            calibration_profile=eff_cal_profile,
+            set_card_bias=eff_card_bias,
         )
         return self._build_route_result(
             raw,
@@ -557,6 +649,8 @@ class ScryRouter:
         operating_point: str = "id_tau_stop",
         mode: Optional[str] = None,
         selection_policy: Optional[str] = None,
+        calibration_profile: Optional[str] = None,
+        set_card_bias: Optional[Sequence[float]] = None,
         top_k: Optional[int] = None,
         batch_size: int = 16,
         ada_cfg: Optional[Dict[str, Any]] = None,
@@ -573,6 +667,14 @@ class ScryRouter:
         if eff_mode not in VALID_ROUTER_MODES:
             raise ValueError(f"Unknown mode={eff_mode!r}; expected one of {VALID_ROUTER_MODES}")
         eff_policy = self.selection_policy if selection_policy is None else str(selection_policy)
+        eff_cal_profile = (
+            self.calibration_profile if calibration_profile is None else str(calibration_profile)
+        )
+        eff_card_bias = (
+            self.set_card_bias_override
+            if (set_card_bias is None and calibration_profile is None)
+            else set_card_bias
+        )
 
         if len(questions) != len(candidates_list):
             raise ValueError(
@@ -590,6 +692,8 @@ class ScryRouter:
                     operating_point=operating_point,
                     mode=eff_mode,
                     selection_policy=eff_policy,
+                    calibration_profile=eff_cal_profile,
+                    set_card_bias=eff_card_bias,
                     top_k=top_k,
                     ada_cfg=ada_cfg,
                     glr_cfg=glr_cfg,
@@ -615,6 +719,8 @@ class ScryRouter:
             glr_cfg=glr_cfg,
             bridge_anchor_mode=bridge_anchor_mode,
             return_token_scores=return_token_scores,
+            calibration_profile=eff_cal_profile,
+            set_card_bias=eff_card_bias,
         )
         return [
             self._build_route_result(

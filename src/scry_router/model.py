@@ -23,6 +23,7 @@ from scry_router.config import (
     TAIL_IDX_SUFF,
     VALID_BRIDGE_ANCHOR_MODES,
     ScryConfig,
+    resolve_calibration_overrides,
 )
 from scry_router.decoders import (
     ADA_CFG,
@@ -273,6 +274,8 @@ class ScryModel(nn.Module):
         decode_spans: bool = True,
         bridge_anchor_mode: Optional[str] = None,
         return_token_scores: bool = False,
+        calibration_profile: str = "default",
+        set_card_bias: Optional[Sequence[float]] = None,
     ) -> Dict[str, Any]:
         """Single zero-decode prefill pass returning candidate scores, sufficiency, bridge terms & v2 set outputs."""
         with self._forward_lock:
@@ -288,6 +291,8 @@ class ScryModel(nn.Module):
                 decode_spans=decode_spans,
                 bridge_anchor_mode=bridge_anchor_mode,
                 return_token_scores=return_token_scores,
+                calibration_profile=calibration_profile,
+                set_card_bias=set_card_bias,
             )
 
     @staticmethod
@@ -318,6 +323,8 @@ class ScryModel(nn.Module):
         decode_spans: bool = True,
         bridge_anchor_mode: Optional[str] = None,
         return_token_scores: bool = False,
+        calibration_profile: str = "default",
+        set_card_bias: Optional[Sequence[float]] = None,
     ) -> Dict[str, Any]:
         eff_anchor_mode = (
             self.config.bridge_anchor_mode if bridge_anchor_mode is None else str(bridge_anchor_mode)
@@ -326,6 +333,13 @@ class ScryModel(nn.Module):
             raise ValueError(
                 f"Invalid bridge_anchor_mode={eff_anchor_mode!r}; expected one of {VALID_BRIDGE_ANCHOR_MODES}"
             )
+        card_bias_override, eff_min_dynamic_k = resolve_calibration_overrides(
+            self.set_card_bias,
+            calibration_profile=calibration_profile,
+            set_card_bias=set_card_bias,
+            default_min_dynamic_k=self.config.min_dynamic_k,
+            max_size=self.set_head.max_size if self.set_head is not None else self.config.set_max_size,
+        )
         dev = self.device
         use_bidir = self.bidir_ensemble if bidir_ensemble is None else bool(bidir_ensemble)
         k_count = len(candidates)
@@ -400,6 +414,7 @@ class ScryModel(nn.Module):
                 qk_layers=qk_layers,
                 num_key_value_groups=self.collector.num_key_value_groups,
                 scaling=self.collector.scaling,
+                card_bias_override=card_bias_override,
             )
 
         if use_bidir and bsz == 2:
@@ -440,7 +455,7 @@ class ScryModel(nn.Module):
             scores=scores,
             probs=probs,
             tau_sel=tau_sel,
-            min_k=self.config.min_dynamic_k,
+            min_k=eff_min_dynamic_k,
             max_k=self.config.max_dynamic_k,
         )
 
@@ -671,6 +686,8 @@ class ScryModel(nn.Module):
         glr_cfg: Optional[Dict[str, Any]] = None,
         bridge_anchor_mode: Optional[str] = None,
         return_token_scores: bool = False,
+        calibration_profile: str = "default",
+        set_card_bias: Optional[Sequence[float]] = None,
     ) -> List[Dict[str, Any]]:
         """Length-sorted batched inference across multiple pools, scattered back in caller order."""
         eff_anchor_mode = (
@@ -680,6 +697,13 @@ class ScryModel(nn.Module):
             raise ValueError(
                 f"Invalid bridge_anchor_mode={eff_anchor_mode!r}; expected one of {VALID_BRIDGE_ANCHOR_MODES}"
             )
+        card_bias_override, eff_min_dynamic_k = resolve_calibration_overrides(
+            self.set_card_bias,
+            calibration_profile=calibration_profile,
+            set_card_bias=set_card_bias,
+            default_min_dynamic_k=self.config.min_dynamic_k,
+            max_size=self.set_head.max_size if self.set_head is not None else self.config.set_max_size,
+        )
         n = len(questions)
         if n == 0:
             return []
@@ -765,6 +789,7 @@ class ScryModel(nn.Module):
                         qk_layers=qk_layers,
                         num_key_value_groups=self.collector.num_key_value_groups,
                         scaling=self.collector.scaling,
+                        card_bias_override=card_bias_override,
                     )
 
                 cand_scores_cpu = head_out.cand_scores.detach().float().cpu()
@@ -788,7 +813,7 @@ class ScryModel(nn.Module):
                         scores=scores,
                         probs=probs,
                         tau_sel=tau_sel,
-                        min_k=self.config.min_dynamic_k,
+                        min_k=eff_min_dynamic_k,
                         max_k=self.config.max_dynamic_k,
                     )
                     out_dict: Dict[str, Any] = {

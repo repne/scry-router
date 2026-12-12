@@ -70,8 +70,10 @@ Use this matrix to select the right checkpoint, mode, selection policy, and retr
 | **High-throughput offline / batch indexing** | `v2-0.8b` or `v2-4b` | `router.route_batch(..., batch_size=16)` | `head1b_f1` or `head1b_f2` | — | Length-sorted batching minimizes padding waste |
 
 ### When Scry Helps (and When It Doesn't)
-- **Use Scry when** answers require **linking 2–4 interdependent passages** (multi-hop QA, schema/table join selection, incident triage across logs + deploys, caller → callee → definition code chains) where pairwise cross-encoders miss bridge passages that don't mention the original question.
-- **Avoid Scry for pure 1-hop semantic similarity** where each candidate can be judged in isolation against the query — standard bi-encoders or pairwise cross-encoders are already optimal there.
+- **Original goal (multi-hop retrieval):** Scry was designed, trained, and benchmarked specifically for **linking 2–4 interdependent passages** (multi-hop QA, schema/table join selection, incident triage across logs + deploys, caller → callee → definition code chains) where pairwise cross-encoders miss bridge passages that don't mention the original question.
+- **Pure 1-hop vs. mixed 1-hop + multi-hop traffic:**
+  - **Pure 1-hop semantic similarity:** Prefer a standard bi-encoder or pairwise cross-encoder — they may be faster (depending on model size), are trained on massive 1-hop IR corpora, and don't pay cross-passage prefill overhead when passages can be judged in isolation.
+  - **Mixed 1-hop + multi-hop traffic:** Scry v2 can serve mixed traffic in a single sidecar (v2 training includes `4,000` 1-hop pools so Head 1A ranks the answering passage and Head 2 can stop at Round 1), **with an important calibration caveat**: see [Single-Hop & Mixed-Traffic Calibration Workaround](#single-hop--mixed-traffic-calibration-workaround) below.
 - **When to enable early stopping (`operating_point`)**:
   - **`"always_escalate"`**: Best when your retriever is fast and cheap (e.g., in-RAM BM25 or local FAISS taking 2–5 ms) and queries are mostly multi-hop — running round 2 costs ~20 ms and avoids false-early-stop recall loss.
   - **`"id_tau_stop"`**: Best when traffic is roughly 50/50 single-hop vs. multi-hop and your retriever has high latency or per-query API cost.
@@ -153,8 +155,37 @@ out = router.route(question, candidates_50, cand_bi_use_flex=True)
 | `"head1b_f2"` | v2 | Bayes F2-optimal (recall-weighted) subset | **Recommended before an answering LLM** — prefers keeping a borderline gold passage over dropping it |
 | `"head1b_map"` | v2 | Maximum a posteriori subset | Highest exact-match probability under the calibrated subset distribution |
 | `"head1b_fixed_k"` | v2 | Best subset of exact size `top_k` (`1..4`) | When hop count / budget is known in advance |
-| `"head1a_dynamic"` | v1 & v2 | Calibrated Head 1A dynamic-$k$ (`tau_sel`, $k \in [2, 4]$) | Canonical v1 selection mode (or head-chopped `use_set_head=False`) |
+| `"head1a_dynamic"` | v1 & v2 | Calibrated Head 1A dynamic-$k$ (`tau_sel`, $k \in [2, 4]$; $k \in [1, 4]$ under `mixed_1hop`/`single_hop`) | Canonical v1 selection mode (or head-chopped `use_set_head=False`) |
 | `"top_k"` | v1 & v2 | Fixed `top_k` passages ranked by Head 1A score | Fixed context budget |
+
+#### Single-Hop & Mixed-Traffic Calibration Workaround
+
+> **Validation Caveat (Temporary Workaround):** Scry's original research goal and evaluation suite are strictly **multi-hop (`|Y+| ∈ {2, 3, 4}`)**; **no pure 1-hop IR benchmark (MS MARCO, NQ, BEIR) has been formally evaluated or used for calibration yet.** Although v2's training schedule included `4,000` single-hop pools (mainly so Head 2 learns when a single passage is sufficient), post-hoc Head-1B calibration ran strictly on multi-hop `musique_dev_tune` (`0` single-hop items), which drove `set_card_bias[0]` (`|S|=1`) down to its `-6.0` floor on the published v2 checkpoints (and `head1a_dynamic` clamps `min_dynamic_k = 2`).
+>
+> Clear 1-hop hits often still overcome `-6.0` on their own, but borderline 1-hop queries with a close topical distractor will lean toward returning 2 passages instead of 1.
+
+Until a dedicated 1-hop/mixed calibration split is benchmarked, `ScryRouter` exposes a **non-mutating, thread-safe runtime workaround** (`calibration_profile` and explicit `set_card_bias`):
+
+| Profile | Effect on Head 1B `set_card_bias[0]` (`|S|=1`) | Effect on `{2,3,4}`-hop biases | `head1a_dynamic` `min_k` | Intended Use |
+| :--- | :--- | :--- | :---: | :--- |
+| `"default"` *(default)* | Checkpoint value (`-6.0` on published v2) | Unchanged | `2` | Locked multi-hop paper behavior |
+| `"mixed_1hop"` | Lifted to `-0.92901` (A4 training prior debias) | Unchanged | `1` | Mixed 1-hop + multi-hop traffic *(temporary workaround)* |
+| `"single_hop"` | Lifted to `0.0` (neutral vs. `|S|=2` gauge pin) | Unchanged | `1` | Predominantly 1-hop traffic *(temporary workaround)* |
+
+```python
+from scry_router import ScryRouter
+
+# Set a router-wide default for mixed 1-hop + multi-hop traffic (weights are never mutated):
+router = ScryRouter.from_pretrained("v2-4b", calibration_profile="mixed_1hop", device="cuda")
+
+# Or override per-request (thread-safe across concurrent requests):
+out = router.route(question, candidates, calibration_profile="single_hop")
+
+# Or pass a custom 4-float set_card_bias fitted on your own validation mix:
+out = router.route(question, candidates, set_card_bias=[-0.5, 0.0, 0.76, 6.0])
+```
+
+Note that lifting `set_card_bias[0]` has **zero effect** on Head-1A ranking or fixed-`k` multi-hop recall, but because it has not been formally validated on a held-out mixed 1-hop + multi-hop benchmark, you should verify it on your own query distribution (especially if strict multi-hop exact-set accuracy matters).
 
 ---
 
@@ -301,9 +332,11 @@ scry-router download v2-4b
 # Inspect checkpoint architecture, version, layer count, quantization & calibration buffers
 scry-router info v2-4b
 
-# Route passages from JSON stdin or file (supports --num-layers and --no-set-head)
+# Route passages from JSON stdin or file (supports --num-layers, --no-set-head, and --calibration-profile)
 scry-router route v1-0.8b-w4w8 --question "..." --candidates-file passages.json
 scry-router route v2-4b --num-layers 24 --question "..." --candidates-file passages.json
+scry-router route v2-4b --calibration-profile mixed_1hop --question "..." --candidates-file passages.json
+scry-router route v2-4b --set-card-bias "-0.93,0.0,0.76,6.0" --question "..." --candidates-file passages.json
 ```
 
 ---

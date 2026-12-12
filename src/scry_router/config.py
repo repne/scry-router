@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields
-from typing import Any, Dict, Tuple
+import math
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # 4 unused high vocab IDs strictly inside 248058..248319 (above Qwen3.5's
 # highest existing added token 248076 '<|audio_pad|>') on both 0.8B and 4B.
@@ -47,9 +48,73 @@ VALID_SELECTION_POLICIES: Tuple[str, ...] = (
     "head1b_fixed_k",
     "top_k",
 )
+VALID_CALIBRATION_PROFILES: Tuple[str, ...] = (
+    "default",
+    "mixed_1hop",
+    "single_hop",
+)
+
+# Temporary runtime workaround floors for Head-1B `set_card_bias[0]` (|S|=1).
+# Shipped v2 checkpoints were calibrated strictly on multi-hop `musique_dev_tune`
+# (0 1-hop examples), clamping `set_card_bias[0]` to -6.0.
+MIXED_1HOP_SINGLETON_BIAS_FLOOR: float = -0.92901
+SINGLE_HOP_SINGLETON_BIAS_FLOOR: float = 0.0
 
 SET_TOP_M = 8
 SET_MAX_SIZE = 4
+
+
+def resolve_calibration_overrides(
+    base_card_bias: Sequence[float],
+    *,
+    calibration_profile: str = "default",
+    set_card_bias: Optional[Sequence[float]] = None,
+    default_min_dynamic_k: int = 2,
+    max_size: int = SET_MAX_SIZE,
+) -> Tuple[Optional[List[float]], int]:
+    """Resolve runtime `(card_bias_override, min_dynamic_k)` without mutating model weights.
+
+    Profiles:
+      - `"default"`: Use the checkpoint's locked `set_card_bias` and `min_dynamic_k` unchanged.
+      - `"mixed_1hop"`: Lift `set_card_bias[0]` from the multi-hop `-6.0` floor up to the
+        training prior debias (`-0.92901`) while preserving `{2,3,4}`-hop biases, and allow
+        `min_dynamic_k=1`.
+      - `"single_hop"`: Lift `set_card_bias[0]` to a neutral `0.0` floor (matching the `|S|=2`
+        gauge pin) while preserving `{2,3,4}`-hop biases, and allow `min_dynamic_k=1`.
+    """
+    prof = str(calibration_profile)
+    if prof not in VALID_CALIBRATION_PROFILES:
+        raise ValueError(
+            f"Unknown calibration_profile={prof!r}; expected one of {VALID_CALIBRATION_PROFILES}"
+        )
+
+    eff_min_k = 1 if prof in ("mixed_1hop", "single_hop") else int(default_min_dynamic_k)
+
+    if set_card_bias is not None:
+        vals = [float(x) for x in set_card_bias]
+        if len(vals) != int(max_size):
+            raise ValueError(
+                f"set_card_bias must have length {max_size}, got {len(vals)}: {vals!r}"
+            )
+        if not all(math.isfinite(x) for x in vals):
+            raise ValueError(f"set_card_bias values must be finite, got {vals!r}")
+        return vals, eff_min_k
+
+    if prof == "default":
+        return None, eff_min_k
+
+    base = [float(x) for x in base_card_bias]
+    if len(base) != int(max_size):
+        base = (base + [0.0] * int(max_size))[: int(max_size)]
+
+    floor = (
+        MIXED_1HOP_SINGLETON_BIAS_FLOOR
+        if prof == "mixed_1hop"
+        else SINGLE_HOP_SINGLETON_BIAS_FLOOR
+    )
+    adjusted = list(base)
+    adjusted[0] = max(adjusted[0], floor)
+    return adjusted, eff_min_k
 
 
 @dataclass

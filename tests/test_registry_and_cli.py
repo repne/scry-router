@@ -186,3 +186,35 @@ def test_cli_route_accepts_list_and_object_on_stdin(tmp_path: Path, monkeypatch,
     assert rc2 == 0
     out2 = json.loads(capsys.readouterr().out)
     assert out2["selected_indices"] == out1["selected_indices"]
+
+    # 3. CLI calibration profile & explicit set-card-bias flags on v2 checkpoint
+    model_v2 = make_tiny_scry_model(version="v2", num_hidden_layers=8, seed=99)
+    ckpt_v2 = write_test_bf16_checkpoint(model_v2, tmp_path / "cli_route_v2_ckpt")
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        staticmethod(lambda *a, **kw: model_v2.tokenizer),
+    )
+    monkeypatch.setattr(
+        cli.sys,
+        "stdin",
+        io.StringIO(json.dumps({"question": "Where was Nolan born?", "candidates": cands})),
+    )
+    rc3 = cli.main(
+        [
+            "route",
+            str(ckpt_v2),
+            "--device",
+            "cpu",
+            "--local-files-only",
+            "--selection-policy",
+            "head1b_map",
+            "--calibration-profile",
+            "mixed_1hop",
+            "--set-card-bias",
+            "20.0,0.0,0.0,0.0",
+        ]
+    )
+    assert rc3 == 0
+    out3 = json.loads(capsys.readouterr().out)
+    assert len(out3["selected_indices"]) == 1

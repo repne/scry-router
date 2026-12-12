@@ -249,6 +249,7 @@ class LinkSetHead(nn.Module):
         qk_layers: Sequence[Tuple[torch.Tensor, torch.Tensor]],
         num_key_value_groups: int,
         scaling: float,
+        card_bias_override: Optional[Sequence[float]] = None,
     ) -> SetHeadOutputs:
         pi, slot_valid, sorted_scores = self.select_top_candidates(cand_scores, cand_valid_mask)
         u, tok_in_slot = self.pool_candidate_vectors(h_last, s_t, token_to_cand, pi, slot_valid)
@@ -302,9 +303,22 @@ class LinkSetHead(nn.Module):
             memb.view(1, n_sub, m) <= slot_valid.view(bsz, 1, m).to(memb.dtype)
         ).all(dim=-1)
         neg_fill = torch.full_like(raw_logits.float(), _NEG)
-        card_bias_per_sub = self.set_card_bias[
+        if card_bias_override is not None:
+            card_bias_vec = torch.as_tensor(
+                list(card_bias_override), dtype=raw_logits.dtype, device=raw_logits.device
+            )
+            if card_bias_vec.numel() != self.max_size:
+                raise ValueError(
+                    f"card_bias_override must have length {self.max_size}, "
+                    f"got {card_bias_vec.numel()}"
+                )
+        else:
+            card_bias_vec = self.set_card_bias.to(
+                dtype=raw_logits.dtype, device=raw_logits.device
+            )
+        card_bias_per_sub = card_bias_vec[
             (tb.card - 1).clamp(min=0, max=self.max_size - 1)
-        ].to(raw_logits.dtype)
+        ]
         subset_logits = torch.where(
             subset_valid, raw_logits.float() + card_bias_per_sub.unsqueeze(0), neg_fill
         )
