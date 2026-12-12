@@ -1,0 +1,620 @@
+"""Production `ScryRouter` SDK supporting Scry v1, Scry v2, and layer-truncated checkpoints."""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import torch
+
+from scry_router.config import (
+    VALID_OPERATING_POINTS,
+    VALID_QUANTIZATIONS,
+    VALID_ROUTER_MODES,
+    VALID_SELECTION_POLICIES,
+)
+from scry_router.model import ScryModel
+from scry_router.quantization import (
+    compute_module_storage_bytes,
+    load_quantized_checkpoint,
+)
+from scry_router.registry import (
+    ModelSpec,
+    download_model,
+    is_offline_env,
+    list_models,
+    resolve_checkpoint_path,
+)
+from scry_router.tokens import extract_candidate_text
+
+
+def compute_bayes_prior_prob(
+    p_cal: float,
+    pi_live: float = 0.25,
+    pi_cal: float = 0.50,
+) -> float:
+    """Closed-form Bayes base-rate prior adjustment: `logit(p_bayes) = logit(p_cal) + log_odds_shift`."""
+    p = min(max(float(p_cal), 1e-6), 1.0 - 1e-6)
+    lo_live = math.log(float(pi_live) / (1.0 - float(pi_live)))
+    lo_cal = math.log(float(pi_cal) / (1.0 - float(pi_cal)))
+    logit_bayes = math.log(p / (1.0 - p)) + (lo_live - lo_cal)
+    return float(1.0 / (1.0 + math.exp(-logit_bayes)))
+
+
+def _compute_operating_decision(
+    p_suff: float,
+    tau_stop_id: float,
+    operating_point: str = "id_tau_stop",
+    pi_live: float = 0.25,
+    pi_cal: float = 0.50,
+) -> Tuple[bool, float]:
+    op = str(operating_point)
+    if op not in VALID_OPERATING_POINTS:
+        raise ValueError(
+            f"Unknown operating_point={op!r}; expected one of {VALID_OPERATING_POINTS}"
+        )
+    if op == "always_escalate":
+        return False, float(p_suff)
+    if op == "id_tau_stop":
+        return bool(float(p_suff) >= float(tau_stop_id)), float(p_suff)
+    p_bayes = compute_bayes_prior_prob(p_suff, pi_live=pi_live, pi_cal=pi_cal)
+    return bool(p_bayes >= float(tau_stop_id)), p_bayes
+
+
+@dataclass
+class RouteResult(Mapping[str, Any]):
+    """Typed routing result with full dict-like (`Mapping`) access."""
+
+    selected_indices: List[int]
+    selected_texts: List[str]
+    scores: List[float]
+    probs: List[float]
+    p_sufficient: float
+    p_sufficient_operating: float
+    suff_logit: float
+    stop_search: bool
+    operating_point: str
+    selection_policy: str
+    version: str
+    mode: str
+    quantization: str
+    bridge_terms: List[Tuple[str, float]]
+    spans: List[Dict[str, Any]]
+    extras: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to a plain JSON-serializable dictionary."""
+        base: Dict[str, Any] = {
+            "selected_indices": list(self.selected_indices),
+            "selected_texts": list(self.selected_texts),
+            "scores": list(self.scores),
+            "probs": list(self.probs),
+            "p_sufficient": float(self.p_sufficient),
+            "p_sufficient_operating": float(self.p_sufficient_operating),
+            "suff_logit": float(self.suff_logit),
+            "stop_search": bool(self.stop_search),
+            "operating_point": str(self.operating_point),
+            "selection_policy": str(self.selection_policy),
+            "version": str(self.version),
+            "mode": str(self.mode),
+            "quantization": str(self.quantization),
+            "bridge_terms": list(self.bridge_terms),
+            "spans": list(self.spans),
+        }
+        base.update(self.extras)
+        return base
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self.extras:
+            return self.extras[key]
+        if key != "extras" and hasattr(self, key):
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.to_dict())
+
+    def __len__(self) -> int:
+        return len(self.to_dict())
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        if key in self.extras:
+            return True
+        return key != "extras" and hasattr(self, key)
+
+
+def _resolve_selected_indices(
+    raw: Dict[str, Any],
+    *,
+    policy: str,
+    has_set_head: bool,
+    top_k: Optional[int] = None,
+) -> Tuple[List[int], str]:
+    eff_policy = str(policy)
+    if eff_policy not in VALID_SELECTION_POLICIES:
+        raise ValueError(
+            f"Unknown selection_policy={eff_policy!r}; expected one of {VALID_SELECTION_POLICIES}"
+        )
+
+    if eff_policy == "auto":
+        eff_policy = "head1b_f1" if (has_set_head and "set_selected_f1" in raw) else "head1a_dynamic"
+
+    scores = raw["scores"]
+    k_total = len(scores)
+    if k_total == 0:
+        return [], eff_policy
+
+    if eff_policy == "head1a_dynamic":
+        return [int(i) for i in raw["selected_dynamic"]], eff_policy
+
+    if eff_policy == "top_k":
+        k_eff = min(k_total, max(1, int(top_k if top_k is not None else 4)))
+        ranked = sorted(range(k_total), key=lambda i: (-float(scores[i]), i))
+        return ranked[:k_eff], eff_policy
+
+    if not has_set_head or "set_selected_f1" not in raw:
+        raise ValueError(
+            f"selection_policy={eff_policy!r} requires a Scry v2 checkpoint with LinkSetHead "
+            "(use 'auto', 'head1a_dynamic', or 'top_k' for Scry v1 or head-chopped checkpoints)."
+        )
+
+    if eff_policy == "head1b_f1":
+        return [int(i) for i in raw["set_selected_f1"]], eff_policy
+    if eff_policy == "head1b_f2":
+        return [int(i) for i in raw["set_selected_f2"]], eff_policy
+    if eff_policy == "head1b_map":
+        return [int(i) for i in raw["set_selected_map"]], eff_policy
+    if eff_policy == "head1b_fixed_k":
+        k_req = max(1, min(4, int(top_k if top_k is not None else 2)))
+        by_k = raw.get("set_selected_by_k") or {}
+        if k_req in by_k:
+            return [int(i) for i in by_k[k_req]], eff_policy
+        best_avail = max(by_k.keys())
+        return [int(i) for i in by_k[best_avail]], eff_policy
+
+    return [int(i) for i in raw["selected_dynamic"]], eff_policy
+
+
+class ScryRouter:
+    """Production zero-decode prefill router supporting Scry v1, Scry v2, and layer-truncated models.
+
+    Quickstart:
+        >>> from scry_router import ScryRouter
+        >>> router = ScryRouter.from_pretrained("v2-4b", device="cuda")
+        >>> router = ScryRouter.from_pretrained("v2-4b", num_layers=24, device="cuda")  # truncated 24L
+        >>> router = ScryRouter.from_pretrained("v1-0.8b-w4w8", device="cuda")
+        >>> out = router.route(question="...", candidates=passages)
+    """
+
+    def __init__(
+        self,
+        model: ScryModel,
+        quantization: str = "none",
+        mode: str = "fast",
+        selection_policy: str = "auto",
+        quant_meta: Optional[Dict[str, Any]] = None,
+        source_dir: Optional[str | Path] = None,
+    ) -> None:
+        if mode not in VALID_ROUTER_MODES:
+            raise ValueError(f"Unknown mode={mode!r}; expected one of {VALID_ROUTER_MODES}")
+        if quantization not in ("none", "int4"):
+            raise ValueError(f"quantization must be 'none' or 'int4', got {quantization!r}")
+        if selection_policy not in VALID_SELECTION_POLICIES:
+            raise ValueError(
+                f"Unknown selection_policy={selection_policy!r}; expected one of {VALID_SELECTION_POLICIES}"
+            )
+
+        self.model: ScryModel = model
+        self.model.eval()
+        self.quantization: str = str(quantization)
+        self.mode: str = str(mode)
+        self.selection_policy: str = str(selection_policy)
+        self.quant_meta: Dict[str, Any] = dict(quant_meta or {})
+        self.source_dir: Optional[str] = str(source_dir) if source_dir is not None else None
+        self.model.bidir_ensemble = self.mode == "order_invariant"
+
+        q_tag = "int4" if self.quantization == "int4" else "bf16"
+        m_tag = "bidir" if self.mode == "order_invariant" else "bs1"
+        self.name: str = f"scry_{self.version}_router_{q_tag}_{m_tag}"
+
+    @staticmethod
+    def available_models(version: Optional[str] = None) -> List[ModelSpec]:
+        """List registered Scry v1 and v2 HuggingFace Hub model presets."""
+        return list_models(version=version)
+
+    @staticmethod
+    def download(
+        model_or_repo: str,
+        *,
+        revision: Optional[str] = None,
+        cache_dir: Optional[str | Path] = None,
+        local_dir: Optional[str | Path] = None,
+        token: Optional[str | bool] = None,
+        local_files_only: Optional[bool] = None,
+    ) -> Path:
+        """Download a Scry v1 or v2 checkpoint by preset alias or HuggingFace repo ID."""
+        return download_model(
+            model_or_repo,
+            revision=revision,
+            cache_dir=cache_dir,
+            local_dir=local_dir,
+            token=token,
+            local_files_only=local_files_only,
+        )
+
+    @classmethod
+    def from_model(
+        cls,
+        model: ScryModel,
+        mode: str = "fast",
+        selection_policy: str = "auto",
+    ) -> "ScryRouter":
+        """Wrap an existing in-memory `ScryModel`."""
+        return cls(
+            model=model,
+            quantization="none",
+            mode=mode,
+            selection_policy=selection_policy,
+        )
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        path_or_model: str | Path,
+        *,
+        quantization: str = "auto",
+        mode: str = "fast",
+        selection_policy: str = "auto",
+        device: Optional[torch.device | str] = None,
+        dtype: Optional[torch.dtype] = None,
+        revision: Optional[str] = None,
+        cache_dir: Optional[str | Path] = None,
+        token: Optional[str | bool] = None,
+        local_files_only: Optional[bool] = None,
+        tokenizer: Optional[Any] = None,
+        num_layers: Optional[int] = None,
+        use_set_head: Optional[bool] = None,
+    ) -> "ScryRouter":
+        """Load a Scry v1, v2, or layer-truncated router from a directory, preset alias, or HF repo ID.
+
+        Args:
+            path_or_model: Preset alias (`"v1-0.8b-w4w8"`, `"v2-0.8b"`, `"v2-4b"`), HF repo ID, or directory.
+            num_layers: Optional top-layer truncation (e.g. `24` or `28` on a 32-layer 4B checkpoint)
+                to drop upper transformer layers before moving weights to GPU.
+            use_set_head: Optional override (`False` chops Head 1B and routes with Head 1A only).
+        """
+        if quantization not in VALID_QUANTIZATIONS:
+            raise ValueError(
+                f"Unknown quantization={quantization!r}; expected one of {VALID_QUANTIZATIONS}"
+            )
+        if mode not in VALID_ROUTER_MODES:
+            raise ValueError(f"Unknown mode={mode!r}; expected one of {VALID_ROUTER_MODES}")
+        if selection_policy not in VALID_SELECTION_POLICIES:
+            raise ValueError(
+                f"Unknown selection_policy={selection_policy!r}; expected one of {VALID_SELECTION_POLICIES}"
+            )
+
+        cdir = resolve_checkpoint_path(
+            path_or_model,
+            revision=revision,
+            cache_dir=cache_dir,
+            token=token,
+            local_files_only=local_files_only,
+        )
+        offline = is_offline_env() if local_files_only is None else bool(local_files_only)
+
+        is_packed_int4_dir = (cdir / "quant_config.json").is_file() and (
+            cdir / "quantized_backbone.safetensors"
+        ).is_file()
+
+        eff_quant = quantization
+        if eff_quant == "auto":
+            eff_quant = "int4" if is_packed_int4_dir else "none"
+
+        if is_packed_int4_dir:
+            if eff_quant == "none":
+                raise ValueError(
+                    f"{cdir} is a packed W4/W8 checkpoint (no BF16 safetensors); "
+                    "pass quantization='int4' or quantization='auto'."
+                )
+            qmeta = json.loads((cdir / "quant_config.json").read_text(encoding="utf-8"))
+            model = load_quantized_checkpoint(
+                cdir,
+                device=device,
+                dtype=dtype,
+                tokenizer=tokenizer,
+                local_files_only=offline,
+                num_layers=num_layers,
+                use_set_head=use_set_head,
+            )
+            return cls(
+                model=model,
+                quantization="int4",
+                mode=mode,
+                selection_policy=selection_policy,
+                quant_meta=qmeta,
+                source_dir=cdir,
+            )
+
+        if eff_quant == "int4":
+            raise ValueError(
+                f"{cdir} is a BF16 checkpoint (no packed W4/W8 weights found); "
+                "load a published W4/W8 checkpoint (e.g. 'v1-0.8b-w4w8') or pass quantization='auto'."
+            )
+
+        model = ScryModel.from_checkpoint(
+            cdir,
+            dtype=dtype,
+            device=device,
+            local_files_only=offline,
+            tokenizer=tokenizer,
+            num_layers=num_layers,
+            use_set_head=use_set_head,
+        )
+        return cls(
+            model=model,
+            quantization="none",
+            mode=mode,
+            selection_policy=selection_policy,
+            source_dir=cdir,
+        )
+
+    @property
+    def version(self) -> str:
+        return self.model.version
+
+    @property
+    def num_layers(self) -> int:
+        return self.model.num_layers
+
+    @property
+    def has_set_head(self) -> bool:
+        return self.model.set_head is not None
+
+    @property
+    def device(self) -> torch.device:
+        return self.model.device
+
+    @property
+    def config(self) -> Any:
+        return self.model.config
+
+    @property
+    def heads(self) -> Any:
+        return self.model.heads
+
+    @property
+    def tau_sel(self) -> float:
+        return self.model.tau_sel
+
+    @property
+    def tau_stop(self) -> float:
+        return self.model.tau_stop
+
+    @property
+    def set_temperature(self) -> float:
+        return self.model.set_temperature
+
+    @property
+    def set_card_bias(self) -> List[float]:
+        return self.model.set_card_bias
+
+    def memory_footprint_mb(self) -> Dict[str, Any]:
+        """Return deduplicated in-memory parameter + buffer footprint (MB)."""
+        return compute_module_storage_bytes(self.model)
+
+    def set_mode(self, mode: str) -> "ScryRouter":
+        if mode not in VALID_ROUTER_MODES:
+            raise ValueError(f"Unknown mode={mode!r}; expected one of {VALID_ROUTER_MODES}")
+        lock = getattr(self.model, "_forward_lock", None)
+        if lock is not None:
+            with lock:
+                self.mode = str(mode)
+                self.model.bidir_ensemble = self.mode == "order_invariant"
+        else:
+            self.mode = str(mode)
+            self.model.bidir_ensemble = self.mode == "order_invariant"
+        q_tag = "int4" if self.quantization == "int4" else "bf16"
+        m_tag = "bidir" if self.mode == "order_invariant" else "bs1"
+        self.name = f"scry_{self.version}_router_{q_tag}_{m_tag}"
+        return self
+
+    def _build_route_result(
+        self,
+        raw: Dict[str, Any],
+        cand_texts: Sequence[str],
+        *,
+        operating_point: str,
+        eff_mode: str,
+        selection_policy: str,
+        top_k: Optional[int],
+        pi_live: float,
+        pi_cal: float,
+    ) -> RouteResult:
+        selected_indices, eff_policy = _resolve_selected_indices(
+            raw,
+            policy=selection_policy,
+            has_set_head=self.has_set_head,
+            top_k=top_k,
+        )
+        selected_texts = [cand_texts[i] for i in selected_indices]
+        p_suff = float(raw["p_sufficient"])
+        stop_search, p_suff_op = _compute_operating_decision(
+            p_suff=p_suff,
+            tau_stop_id=self.tau_stop,
+            operating_point=operating_point,
+            pi_live=pi_live,
+            pi_cal=pi_cal,
+        )
+
+        extras: Dict[str, Any] = {}
+        for key in (
+            "top8_indices",
+            "set_selected_by_k",
+            "set_selected_f1",
+            "set_selected_f2",
+            "set_selected_map",
+            "set_top_subsets",
+            "per_cand_token_scores",
+        ):
+            if key in raw:
+                extras[key] = raw[key]
+
+        return RouteResult(
+            selected_indices=selected_indices,
+            selected_texts=selected_texts,
+            scores=list(raw["scores"]),
+            probs=list(raw["probs"]),
+            p_sufficient=p_suff,
+            p_sufficient_operating=p_suff_op,
+            suff_logit=float(raw["suff_logit"]),
+            stop_search=stop_search,
+            operating_point=str(operating_point),
+            selection_policy=eff_policy,
+            version=self.version,
+            mode=eff_mode,
+            quantization=self.quantization,
+            bridge_terms=list(raw["bridge_terms"]),
+            spans=list(raw["spans"]),
+            extras=extras,
+        )
+
+    @torch.inference_mode()
+    def route(
+        self,
+        question: str,
+        candidates: Sequence[Any],
+        *,
+        bm25: Optional[Any] = None,
+        operating_point: str = "id_tau_stop",
+        mode: Optional[str] = None,
+        selection_policy: Optional[str] = None,
+        top_k: Optional[int] = None,
+        ada_cfg: Optional[Dict[str, Any]] = None,
+        glr_cfg: Optional[Dict[str, Any]] = None,
+        cand_bi_use_flex: Optional[bool] = None,
+        decode_spans: bool = True,
+        bridge_anchor_mode: Optional[str] = None,
+        return_token_scores: bool = False,
+        pi_live: float = 0.25,
+        pi_cal: float = 0.50,
+    ) -> RouteResult:
+        """Run a single zero-decode prefill pass returning selected passages, stopping flag & bridge terms."""
+        eff_mode = self.mode if mode is None else str(mode)
+        if eff_mode not in VALID_ROUTER_MODES:
+            raise ValueError(f"Unknown mode={eff_mode!r}; expected one of {VALID_ROUTER_MODES}")
+        eff_policy = self.selection_policy if selection_policy is None else str(selection_policy)
+        use_bidir = eff_mode == "order_invariant"
+
+        cand_texts = [extract_candidate_text(c) for c in candidates]
+        raw = self.model.predict_pool(
+            question=question,
+            candidates=cand_texts,
+            bm25=bm25,
+            bidir_ensemble=use_bidir,
+            ada_cfg=ada_cfg,
+            glr_cfg=glr_cfg,
+            cand_bi_use_flex=cand_bi_use_flex,
+            decode_spans=decode_spans,
+            bridge_anchor_mode=bridge_anchor_mode,
+            return_token_scores=return_token_scores,
+        )
+        return self._build_route_result(
+            raw,
+            cand_texts,
+            operating_point=operating_point,
+            eff_mode=eff_mode,
+            selection_policy=eff_policy,
+            top_k=top_k,
+            pi_live=pi_live,
+            pi_cal=pi_cal,
+        )
+
+    @torch.inference_mode()
+    def route_batch(
+        self,
+        questions: Sequence[str],
+        candidates_list: Sequence[Sequence[Any]],
+        *,
+        bm25: Optional[Any] = None,
+        operating_point: str = "id_tau_stop",
+        mode: Optional[str] = None,
+        selection_policy: Optional[str] = None,
+        top_k: Optional[int] = None,
+        batch_size: int = 16,
+        ada_cfg: Optional[Dict[str, Any]] = None,
+        glr_cfg: Optional[Dict[str, Any]] = None,
+        cand_bi_use_flex: Optional[bool] = None,
+        decode_spans: bool = True,
+        bridge_anchor_mode: Optional[str] = None,
+        return_token_scores: bool = False,
+        pi_live: float = 0.25,
+        pi_cal: float = 0.50,
+    ) -> List[RouteResult]:
+        """Run length-sorted batched zero-decode routing over multiple `(question, candidates)` pools."""
+        eff_mode = self.mode if mode is None else str(mode)
+        if eff_mode not in VALID_ROUTER_MODES:
+            raise ValueError(f"Unknown mode={eff_mode!r}; expected one of {VALID_ROUTER_MODES}")
+        eff_policy = self.selection_policy if selection_policy is None else str(selection_policy)
+
+        if len(questions) != len(candidates_list):
+            raise ValueError(
+                f"questions ({len(questions)}) and candidates_list ({len(candidates_list)}) length mismatch"
+            )
+        if not questions:
+            return []
+
+        if eff_mode == "order_invariant":
+            return [
+                self.route(
+                    q,
+                    cands,
+                    bm25=bm25,
+                    operating_point=operating_point,
+                    mode=eff_mode,
+                    selection_policy=eff_policy,
+                    top_k=top_k,
+                    ada_cfg=ada_cfg,
+                    glr_cfg=glr_cfg,
+                    cand_bi_use_flex=cand_bi_use_flex,
+                    decode_spans=decode_spans,
+                    bridge_anchor_mode=bridge_anchor_mode,
+                    return_token_scores=return_token_scores,
+                    pi_live=pi_live,
+                    pi_cal=pi_cal,
+                )
+                for q, cands in zip(questions, candidates_list)
+            ]
+
+        cand_texts_list = [[extract_candidate_text(c) for c in cands] for cands in candidates_list]
+        raw_list = self.model.predict_pool_batch(
+            questions=questions,
+            candidates_list=cand_texts_list,
+            bm25=bm25,
+            cand_bi_use_flex=cand_bi_use_flex,
+            batch_size=batch_size,
+            decode_spans=decode_spans,
+            ada_cfg=ada_cfg,
+            glr_cfg=glr_cfg,
+            bridge_anchor_mode=bridge_anchor_mode,
+            return_token_scores=return_token_scores,
+        )
+        return [
+            self._build_route_result(
+                raw,
+                cand_texts,
+                operating_point=operating_point,
+                eff_mode=eff_mode,
+                selection_policy=eff_policy,
+                top_k=top_k,
+                pi_live=pi_live,
+                pi_cal=pi_cal,
+            )
+            for raw, cand_texts in zip(raw_list, cand_texts_list)
+        ]

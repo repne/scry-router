@@ -1,0 +1,122 @@
+"""Tests for model registry (v1 & v2 HF repos), legacy config compatibility, and CLI."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from scry_router import (
+    MODEL_REGISTRY,
+    ScryConfig,
+    cli,
+    get_model_spec,
+    list_models,
+    resolve_checkpoint_path,
+)
+from tests.conftest import make_tiny_scry_model, write_test_bf16_checkpoint
+
+
+def test_registry_has_all_v1_and_v2_checkpoints() -> None:
+    all_specs = list_models()
+    repos = {s.repo_id for s in all_specs}
+    assert repos == {
+        "repne/scry-0.8b-omni",
+        "repne/scry-0.8b-omni-w4w8",
+        "repne/Scry2-0.8B",
+        "repne/Scry2-4B",
+    }
+
+    assert get_model_spec("v1-0.8b").repo_id == "repne/scry-0.8b-omni"
+    assert get_model_spec("v1-0.8b-w4w8").repo_id == "repne/scry-0.8b-omni-w4w8"
+    assert get_model_spec("v2-0.8b").repo_id == "repne/Scry2-0.8B"
+    assert get_model_spec("v2-4b").repo_id == "repne/Scry2-4B"
+    assert get_model_spec("Scry2-4B").repo_id == "repne/Scry2-4B"
+    assert len(list_models(version="v1")) == 2
+    assert len(list_models(version="v2")) == 2
+    assert set(MODEL_REGISTRY.keys()) == {"v1-0.8b", "v1-0.8b-w4w8", "v2-0.8b", "v2-4b"}
+
+
+def test_resolve_checkpoint_downloads_via_hub_and_handles_final_subdir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    model = make_tiny_scry_model(version="v2", seed=88)
+    parent_dir = tmp_path / "hub_snapshot"
+    write_test_bf16_checkpoint(model, parent_dir / "final")
+
+    resolved_local = resolve_checkpoint_path(parent_dir)
+    assert resolved_local == parent_dir / "final"
+
+    calls = []
+
+    def _fake_snapshot_download(**kwargs):
+        calls.append(kwargs)
+        return str(parent_dir)
+
+    import scry_router.registry as reg_mod
+
+    monkeypatch.setattr(reg_mod, "snapshot_download", _fake_snapshot_download)
+    resolved_alias = resolve_checkpoint_path("v2-4b", token="hf_test_token")
+    assert resolved_alias == parent_dir / "final"
+    assert calls[-1]["repo_id"] == "repne/Scry2-4B"
+    assert calls[-1]["token"] == "hf_test_token"
+
+    resolved_repo = resolve_checkpoint_path("repne/Scry2-0.8B", revision="main")
+    assert resolved_repo == parent_dir / "final"
+    assert calls[-1]["repo_id"] == "repne/Scry2-0.8B"
+    assert calls[-1]["revision"] == "main"
+
+
+def test_legacy_v1_and_v2_config_json_compatibility() -> None:
+    v1_raw = {
+        "model_id": "Qwen/Qwen3.5-0.8B",
+        "order_mode": "query_prefix_repeat",
+        "ablation_1a_layer_staged": False,
+        "top_m": 8,
+        "max_query_tokens": 512,
+        "sentinel_ids": [248300, 248301, 248302, 248303],
+        "extra_meta": {"stage": "stage2_qa_code"},
+    }
+    cfg_v1 = ScryConfig.from_dict(v1_raw)
+    assert cfg_v1.scry_version == "v1"
+    assert cfg_v1.use_set_head is False
+    assert cfg_v1.max_query_tokens == 512
+
+    v2_raw = {
+        "model_id": "Qwen/Qwen3.5-4B",
+        "order_mode": "cand_bi_fullattn",
+        "use_set_head": True,
+        "use_rank_emb": False,
+        "selective_gdn_mlp_ckpt": True,
+        "sentinel_ids": [248300, 248301, 248302, 248303],
+        "extra_meta": {"scry_version": "v2"},
+    }
+    cfg_v2 = ScryConfig.from_dict(v2_raw)
+    assert cfg_v2.scry_version == "v2"
+    assert cfg_v2.use_set_head is True
+    assert cfg_v2.order_mode == "cand_bi_fullattn"
+
+
+def test_cli_models_and_info(tmp_path: Path, capsys) -> None:
+    rc = cli.main(["models", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert len(out) == 4
+    assert {row["repo_id"] for row in out} == {
+        "repne/scry-0.8b-omni",
+        "repne/scry-0.8b-omni-w4w8",
+        "repne/Scry2-0.8B",
+        "repne/Scry2-4B",
+    }
+
+    model = make_tiny_scry_model(version="v2", num_hidden_layers=12, seed=91)
+    ckpt_dir = write_test_bf16_checkpoint(model, tmp_path / "cli_v2_ckpt")
+
+    rc2 = cli.main(["info", str(ckpt_dir)])
+    assert rc2 == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["scry_version"] == "v2"
+    assert info["num_layers"] == 12
+    assert info["use_set_head"] is True
+    assert info["quantization"] == "bf16"
+    assert info["has_scry_heads"] is True
+    assert info["has_scry_set_head"] is True

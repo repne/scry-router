@@ -1,0 +1,112 @@
+"""Tests for ScryEnsemble, BM25Index, and MultiHopRetriever (v1 2-round & v2 T-round frontier)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from scry_router import BM25Index, MultiHopRetriever, ScryEnsemble, ScryRouter
+from scry_router.decoders import extract_cand_frontier_bridge
+from tests.conftest import make_sample_candidates, make_tiny_scry_model
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_ensemble_single_and_batched_parity(version: str) -> None:
+    model = make_tiny_scry_model(version=version, seed=61)
+    router = ScryRouter.from_model(model)
+    ens = ScryEnsemble(router, k_ens=3, seed=42)
+
+    cands = make_sample_candidates(8)
+    q = "Where was the director of Inception born?"
+    single = ens.predict_pool(q, cands)
+    assert single["k_ens"] == 3
+    assert len(single["scores"]) == 8
+    if version == "v2":
+        assert len(single["subset_logits_162"]) == 162
+
+    batched = ens.predict_pool_batch([q, q], [cands, cands], batch_size=6)
+    assert len(batched) == 2
+    torch.testing.assert_close(
+        torch.tensor(single["scores"]), torch.tensor(batched[0]["scores"]), atol=1e-4, rtol=1e-4
+    )
+
+
+def test_frontier_bridge_extractor_hard_masks_queried_terms() -> None:
+    text = "Doc0: AlphaLab founder moved to Zorblax before retiring in Aurelia."
+    words = text.split()
+    spans = []
+    pos = 0
+    for w in words:
+        s = text.index(w, pos)
+        spans.append((s, s + len(w)))
+        pos = s + len(w)
+
+    logits = [0.1] * len(words)
+    # Put highest score on Zorblax, second highest on Aurelia
+    z_idx = next(i for i, w in enumerate(words) if "Zorblax" in w)
+    a_idx = next(i for i, w in enumerate(words) if "Aurelia" in w)
+    logits[z_idx] = 8.0
+    logits[a_idx] = 5.0
+
+    kept1, span1 = extract_cand_frontier_bridge(
+        text, spans, logits, queried_terms=set(), question="Where did AlphaLab founder move?"
+    )
+    assert any(w == "zorblax" for w, _ in kept1)
+    assert "Zorblax" in span1
+
+    # After querying 'zorblax', hard 0.0x mask removes it and surfaces 'aurelia'
+    kept2, span2 = extract_cand_frontier_bridge(
+        text, spans, logits, queried_terms={"zorblax"}, question="Where did AlphaLab founder move?"
+    )
+    assert all(w != "zorblax" for w, _ in kept2)
+    assert any(w == "aurelia" for w, _ in kept2)
+    assert "zorblax" not in span2.lower()
+
+
+@pytest.mark.parametrize("version,rounds", [("v1", 2), ("v2", 3)])
+def test_multihop_retriever_end_to_end(version: str, rounds: int) -> None:
+    corpus = [
+        "Doc0: Inception is a 2010 science fiction film directed by Christopher Nolan.",
+        "Doc1: Christopher Nolan was born in Westminster, London.",
+        "Doc2: Westminster is located on the north bank of the River Thames.",
+        "Doc3: The River Thames flows into the North Sea in southeastern England.",
+    ] + [f"Doc{i}: Unrelated note about geology and minerals number {i}." for i in range(4, 24)]
+
+    bm25 = BM25Index(corpus)
+    assert bm25.search_text("Inception director", k=3)[0] == 0
+
+    router = ScryRouter.from_model(make_tiny_scry_model(version=version, seed=71))
+    mh = MultiHopRetriever(
+        router=router,
+        retriever=bm25,
+        pool_size=10,
+        k_keep=4,
+        max_rounds=rounds,
+        operating_point="always_escalate",
+    )
+    res = mh.search("Which sea does the river in the birthplace of the director of Inception flow into?")
+    assert res.rounds_executed >= 1
+    assert res.rounds_executed <= rounds
+    assert len(res.selected_doc_ids) >= 1
+    assert len(res.selected_texts) == len(res.selected_doc_ids)
+    assert res.stopped_early is False
+    assert len(res.trace) == res.rounds_executed
+
+
+def test_bm25_index_thread_safe_concurrent_search() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    corpus = [
+        f"Document {i} about unique_topic_{i} and shared_keyword." for i in range(64)
+    ]
+    bm25 = BM25Index(corpus)
+    expected = {i: bm25.search_text(f"unique_topic_{i}", k=3) for i in range(64)}
+
+    def _query(idx: int) -> tuple[int, list[int]]:
+        return idx, bm25.search_text(f"unique_topic_{idx}", k=3)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for idx, got in pool.map(_query, list(range(64)) * 3):
+            assert got == expected[idx]
+            assert got[0] == idx
+
