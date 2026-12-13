@@ -473,6 +473,8 @@ def load_quantized_checkpoint(
         sh_state = torch.load(set_head_p, map_location="cpu", weights_only=True)
         load_set_head_state(model.set_head, sh_state, source_desc=str(cdir))
 
+    model.calibration_profiles = ScryModel._load_calibration_profiles_json(cdir)
+
     if device is not None:
         model = model.to(torch.device(str(device)))
     model.eval()

@@ -49,7 +49,7 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         size="0.8B",
         quantization="none",
         revision=None,
-        description="Scry v2 0.8B (Bidirectional FullAttn + Top-8 LinkSetHead, BF16)",
+        description="Scry v2 0.8B (Bidirectional FullAttn + Top-8 LinkSetHead, BF16, ~1.5 GiB, ~25 ms/pass)",
     ),
     "v2-4b": ModelSpec(
         alias="v2-4b",
@@ -58,7 +58,16 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         size="4B",
         quantization="none",
         revision=None,
-        description="Scry v2 4B (Bidirectional FullAttn + Top-8 LinkSetHead, 128 FullAttn heads, BF16)",
+        description="Scry v2 4B (Bidirectional FullAttn + Top-8 LinkSetHead, 128 FullAttn heads, BF16, ~7.85 GiB, ~79 ms/pass)",
+    ),
+    "v2-4b-w4w8": ModelSpec(
+        alias="v2-4b-w4w8",
+        repo_id="repne/Scry2-4B-W4W8",
+        version="v2",
+        size="4B",
+        quantization="int4",
+        revision=None,
+        description="Scry v2 4B (Mixed W4/W8 GPTQ, ~2.48 GiB VRAM / 2.41 GiB disk, <=0.17 pp BF16 parity, ~82 ms/pass)",
     ),
 }
 
@@ -69,12 +78,16 @@ _ALIAS_MAP: Dict[str, str] = {
     "scry-v1-0.8b": "v1-0.8b",
     "scry-v1-0.8b-w4w8": "v1-0.8b-w4w8",
     "v2": "v2-0.8b",
+    "v2-w4w8": "v2-4b-w4w8",
+    "v2-4b-int4": "v2-4b-w4w8",
     "scry2": "v2-0.8b",
     "scry-v2": "v2-0.8b",
     "scry2-0.8b": "v2-0.8b",
     "scry-v2-0.8b": "v2-0.8b",
     "scry2-4b": "v2-4b",
     "scry-v2-4b": "v2-4b",
+    "scry2-4b-w4w8": "v2-4b-w4w8",
+    "scry-v2-4b-w4w8": "v2-4b-w4w8",
 }
 
 
@@ -140,7 +153,8 @@ def download_model(
         >>> ckpt = download_model("v1-0.8b-w4w8")
         >>> ckpt = download_model("v2-0.8b")
         >>> ckpt = download_model("v2-4b")
-        >>> ckpt = download_model("repne/Scry2-4B", token="hf_...")
+        >>> ckpt = download_model("v2-4b-w4w8")
+        >>> ckpt = download_model("repne/Scry2-4B-W4W8", token="hf_...")
     """
     spec = get_model_spec(model_or_repo)
     repo_id = spec.repo_id if spec is not None else str(model_or_repo)
@@ -175,8 +189,8 @@ def resolve_checkpoint_path(
 
     Resolution order:
       1. Existing local directory containing `scry_config.json` (or `final/scry_config.json`).
-      2. Registered preset alias (`"v1-0.8b"`, `"v1-0.8b-w4w8"`, `"v2-0.8b"`, `"v2-4b"`).
-      3. HuggingFace Hub repo ID (e.g. `"repne/Scry2-4B"`, `"repne/scry-0.8b-omni-w4w8"`).
+      2. Registered preset alias (`"v1-0.8b"`, `"v1-0.8b-w4w8"`, `"v2-0.8b"`, `"v2-4b"`, `"v2-4b-w4w8"`).
+      3. HuggingFace Hub repo ID (e.g. `"repne/Scry2-4B-W4W8"`, `"repne/Scry2-4B"`, `"repne/scry-0.8b-omni-w4w8"`).
     """
     p = Path(path_or_model).expanduser()
     if p.exists():

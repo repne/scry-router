@@ -147,6 +147,16 @@ class SearchResult:
     stopped_early: bool
     final_route: RouteResult
     trace: List[SearchRoundTrace] = field(default_factory=list)
+    best_round_idx: int = 1
+
+
+def _round_retention_key(route_out: RouteResult, round_idx: int) -> Tuple[float, float, int]:
+    """Ranking key for monotonic best-sufficiency round retention (ties prefer latest round)."""
+    return (
+        round(float(route_out.p_sufficient_operating), 9),
+        round(float(route_out.suff_logit), 6),
+        int(round_idx),
+    )
 
 
 def _interleave_unique(
@@ -218,6 +228,7 @@ class MultiHopRetriever:
         expansion_strategy: str = "auto",
         max_frontier_anchors: int = 2,
         beta_sparse: float = 6.0,
+        retain_best_round: bool = True,
     ) -> None:
         if expansion_strategy not in ("auto", "frontier", "global"):
             raise ValueError(
@@ -237,6 +248,7 @@ class MultiHopRetriever:
         self.expansion_strategy = str(expansion_strategy)
         self.max_frontier_anchors = max(1, int(max_frontier_anchors))
         self.beta_sparse = float(beta_sparse)
+        self.retain_best_round = bool(retain_best_round)
 
     def _search_anchor(
         self,
@@ -283,6 +295,130 @@ class MultiHopRetriever:
         merged = _interleave_unique(qs_hits, s_hits, n_slots=n_slots, exclude=exclude)
         return merged, query_desc
 
+    def _resolve_strategy(self, eff_rounds: int) -> str:
+        strategy = self.expansion_strategy
+        if strategy == "auto":
+            return "frontier" if (self.router.version == "v2" or eff_rounds >= 3) else "global"
+        return strategy
+
+    def _expand_pool_for_round(
+        self,
+        *,
+        question: str,
+        pool_ids: List[int],
+        pool_texts: List[str],
+        route_out: RouteResult,
+        strategy: str,
+        queried_terms: set[str],
+        expanded_doc_ids: set[int],
+        bm25_ref: Optional[BM25Index],
+    ) -> Tuple[List[int], List[int], List[str]]:
+        """Build next-round pool from top `k_keep` ranked passages + novel bridge-expanded hits."""
+        ranked_local = sorted(
+            range(len(pool_ids)), key=lambda i: (-float(route_out.scores[i]), i)
+        )
+        kept_local = ranked_local[: min(self.k_keep, len(pool_ids))]
+        kept_doc_ids = [pool_ids[i] for i in kept_local]
+        n_novel_slots = max(0, self.pool_size - len(kept_doc_ids))
+        exclude_set = set(pool_ids)
+
+        added_ids: List[int] = []
+        expansion_queries: List[str] = []
+
+        if strategy == "frontier":
+            per_cand = route_out.extras.get("per_cand_token_scores")
+            unexpanded_anchors = [
+                li for li in kept_local if pool_ids[li] not in expanded_doc_ids
+            ][: self.max_frontier_anchors]
+            if not unexpanded_anchors:
+                unexpanded_anchors = kept_local[: self.max_frontier_anchors]
+
+            slots_per_anchor = (
+                max(1, n_novel_slots // max(1, len(unexpanded_anchors)))
+                if unexpanded_anchors
+                else 0
+            )
+            for a_pos, local_i in enumerate(unexpanded_anchors):
+                doc_id = pool_ids[local_i]
+                expanded_doc_ids.add(doc_id)
+                rem_slots = n_novel_slots - len(added_ids)
+                if rem_slots <= 0:
+                    break
+                alloc = (
+                    rem_slots
+                    if a_pos == len(unexpanded_anchors) - 1
+                    else min(slots_per_anchor, rem_slots)
+                )
+                info = per_cand.get(local_i) if isinstance(per_cand, dict) else None
+                if info is not None and info.get("char_spans") and info.get("span_logits"):
+                    kept_t, focused_span = extract_cand_frontier_bridge(
+                        cand_text=str(info.get("text") or pool_texts[local_i]),
+                        char_spans=info["char_spans"],
+                        span_logits=info["span_logits"],
+                        queried_terms=queried_terms,
+                        question=question,
+                        bm25=bm25_ref,
+                    )
+                else:
+                    kept_t = [
+                        (t, w)
+                        for t, w in route_out.bridge_terms
+                        if str(t).strip().lower() not in queried_terms
+                    ]
+                    focused_span = " ".join(t for t, _ in kept_t[:4])
+
+                for t, w in kept_t:
+                    if float(w) > 0.0:
+                        queried_terms.add(str(t).strip().lower())
+                for tok in bm25_tokenize(focused_span):
+                    queried_terms.add(tok)
+
+                hits, q_desc = self._search_anchor(
+                    question=question,
+                    kept_terms=kept_t,
+                    focused_span=focused_span,
+                    n_slots=alloc,
+                    exclude=exclude_set,
+                )
+                if q_desc:
+                    expansion_queries.append(q_desc)
+                for h in hits:
+                    if h not in exclude_set:
+                        exclude_set.add(h)
+                        added_ids.append(h)
+        else:
+            # Global v1-style AdaSparse + GLR span expansion.
+            kept_t = [
+                (t, w)
+                for t, w in route_out.bridge_terms
+                if str(t).strip().lower() not in queried_terms
+            ]
+            raw_span = str(route_out.spans[0]["text"]) if route_out.spans else ""
+            span_novel_toks = [
+                tok
+                for tok in bm25_tokenize(raw_span)
+                if tok not in STOPWORDS and tok not in queried_terms
+            ]
+            top_span = raw_span if span_novel_toks else ""
+            for t, w in kept_t:
+                if float(w) > 0.0:
+                    queried_terms.add(str(t).strip().lower())
+            for tok in bm25_tokenize(top_span):
+                queried_terms.add(tok)
+            hits, q_desc = self._search_anchor(
+                question=question,
+                kept_terms=kept_t,
+                focused_span=top_span,
+                n_slots=n_novel_slots,
+                exclude=exclude_set,
+            )
+            if q_desc:
+                expansion_queries.append(q_desc)
+            added_ids.extend(hits)
+
+        next_pool_ids = kept_doc_ids + added_ids[:n_novel_slots]
+        return next_pool_ids, added_ids, expansion_queries
+
     def search(
         self,
         question: str,
@@ -291,16 +427,17 @@ class MultiHopRetriever:
         operating_point: Optional[str] = None,
         selection_policy: Optional[str] = None,
         initial_doc_ids: Optional[Sequence[int]] = None,
+        retain_best_round: Optional[bool] = None,
     ) -> SearchResult:
         """Execute a zero-decode multi-round search and return the routed final evidence set."""
         eff_rounds = self.max_rounds if max_rounds is None else max(1, int(max_rounds))
         eff_op = self.operating_point if operating_point is None else str(operating_point)
         eff_pol = self.selection_policy if selection_policy is None else selection_policy
+        eff_retain_best = (
+            self.retain_best_round if retain_best_round is None else bool(retain_best_round)
+        )
         bm25_ref = self.retriever if isinstance(self.retriever, BM25Index) else None
-
-        strategy = self.expansion_strategy
-        if strategy == "auto":
-            strategy = "frontier" if (self.router.version == "v2" or eff_rounds >= 3) else "global"
+        strategy = self._resolve_strategy(eff_rounds)
 
         pool_ids: List[int] = (
             list(dict.fromkeys(int(d) for d in initial_doc_ids))[: self.pool_size]
@@ -312,7 +449,10 @@ class MultiHopRetriever:
         expanded_doc_ids: set[int] = set()
         trace: List[SearchRoundTrace] = []
         stopped_early = False
-        final_route: Optional[RouteResult] = None
+        best_route: Optional[RouteResult] = None
+        best_pool_ids: List[int] = list(pool_ids)
+        best_round_idx: int = 1
+        best_key: Optional[Tuple[float, float, int]] = None
 
         for round_idx in range(1, eff_rounds + 1):
             pool_texts = [self.retriever.get_document(d) for d in pool_ids]
@@ -327,12 +467,28 @@ class MultiHopRetriever:
                 bridge_anchor_mode="top4" if strategy == "frontier" else None,
                 return_token_scores=(not is_last_round and strategy == "frontier"),
             )
-            final_route = route_out
             sel_doc_ids = [pool_ids[i] for i in route_out.selected_indices if 0 <= i < len(pool_ids)]
 
-            if is_last_round or route_out.stop_search:
-                if not is_last_round and route_out.stop_search:
+            if route_out.stop_search:
+                best_route = route_out
+                best_pool_ids = list(pool_ids)
+                best_round_idx = round_idx
+                best_key = _round_retention_key(route_out, round_idx)
+                if not is_last_round:
                     stopped_early = True
+            elif eff_retain_best:
+                key = _round_retention_key(route_out, round_idx)
+                if best_route is None or best_key is None or key >= best_key:
+                    best_route = route_out
+                    best_pool_ids = list(pool_ids)
+                    best_round_idx = round_idx
+                    best_key = key
+            else:
+                best_route = route_out
+                best_pool_ids = list(pool_ids)
+                best_round_idx = round_idx
+
+            if is_last_round or route_out.stop_search:
                 trace.append(
                     SearchRoundTrace(
                         round_idx=round_idx,
@@ -347,104 +503,16 @@ class MultiHopRetriever:
                 )
                 break
 
-            # Build next-round pool: keep top `k_keep` ranked passages + novel bridge-expanded hits.
-            ranked_local = sorted(
-                range(len(pool_ids)), key=lambda i: (-float(route_out.scores[i]), i)
+            next_pool_ids, added_ids, expansion_queries = self._expand_pool_for_round(
+                question=question,
+                pool_ids=pool_ids,
+                pool_texts=pool_texts,
+                route_out=route_out,
+                strategy=strategy,
+                queried_terms=queried_terms,
+                expanded_doc_ids=expanded_doc_ids,
+                bm25_ref=bm25_ref,
             )
-            kept_local = ranked_local[: min(self.k_keep, len(pool_ids))]
-            kept_doc_ids = [pool_ids[i] for i in kept_local]
-            n_novel_slots = max(0, self.pool_size - len(kept_doc_ids))
-            exclude_set = set(pool_ids)
-
-            added_ids: List[int] = []
-            expansion_queries: List[str] = []
-
-            if strategy == "frontier":
-                per_cand = route_out.extras.get("per_cand_token_scores")
-                unexpanded_anchors = [
-                    li for li in kept_local if pool_ids[li] not in expanded_doc_ids
-                ][: self.max_frontier_anchors]
-                if not unexpanded_anchors:
-                    unexpanded_anchors = kept_local[: self.max_frontier_anchors]
-
-                slots_per_anchor = (
-                    max(1, n_novel_slots // max(1, len(unexpanded_anchors)))
-                    if unexpanded_anchors
-                    else 0
-                )
-                for a_pos, local_i in enumerate(unexpanded_anchors):
-                    doc_id = pool_ids[local_i]
-                    expanded_doc_ids.add(doc_id)
-                    rem_slots = n_novel_slots - len(added_ids)
-                    if rem_slots <= 0:
-                        break
-                    alloc = rem_slots if a_pos == len(unexpanded_anchors) - 1 else min(slots_per_anchor, rem_slots)
-                    info = per_cand.get(local_i) if isinstance(per_cand, dict) else None
-                    if info is not None and info.get("char_spans") and info.get("span_logits"):
-                        kept_t, focused_span = extract_cand_frontier_bridge(
-                            cand_text=str(info.get("text") or pool_texts[local_i]),
-                            char_spans=info["char_spans"],
-                            span_logits=info["span_logits"],
-                            queried_terms=queried_terms,
-                            question=question,
-                            bm25=bm25_ref,
-                        )
-                    else:
-                        kept_t = [
-                            (t, w)
-                            for t, w in route_out.bridge_terms
-                            if str(t).strip().lower() not in queried_terms
-                        ]
-                        focused_span = " ".join(t for t, _ in kept_t[:4])
-
-                    for t, w in kept_t:
-                        if float(w) > 0.0:
-                            queried_terms.add(str(t).strip().lower())
-                    for tok in bm25_tokenize(focused_span):
-                        queried_terms.add(tok)
-
-                    hits, q_desc = self._search_anchor(
-                        question=question,
-                        kept_terms=kept_t,
-                        focused_span=focused_span,
-                        n_slots=alloc,
-                        exclude=exclude_set,
-                    )
-                    if q_desc:
-                        expansion_queries.append(q_desc)
-                    for h in hits:
-                        if h not in exclude_set:
-                            exclude_set.add(h)
-                            added_ids.append(h)
-            else:
-                # Global v1-style AdaSparse + GLR span expansion.
-                kept_t = [
-                    (t, w)
-                    for t, w in route_out.bridge_terms
-                    if str(t).strip().lower() not in queried_terms
-                ]
-                raw_span = str(route_out.spans[0]["text"]) if route_out.spans else ""
-                span_novel_toks = [
-                    tok
-                    for tok in bm25_tokenize(raw_span)
-                    if tok not in STOPWORDS and tok not in queried_terms
-                ]
-                top_span = raw_span if span_novel_toks else ""
-                for t, w in kept_t:
-                    if float(w) > 0.0:
-                        queried_terms.add(str(t).strip().lower())
-                for tok in bm25_tokenize(top_span):
-                    queried_terms.add(tok)
-                hits, q_desc = self._search_anchor(
-                    question=question,
-                    kept_terms=kept_t,
-                    focused_span=top_span,
-                    n_slots=n_novel_slots,
-                    exclude=exclude_set,
-                )
-                if q_desc:
-                    expansion_queries.append(q_desc)
-                added_ids.extend(hits)
 
             trace.append(
                 SearchRoundTrace(
@@ -461,11 +529,11 @@ class MultiHopRetriever:
 
             if not added_ids:
                 break
-            pool_ids = kept_doc_ids + added_ids[:n_novel_slots]
+            pool_ids = next_pool_ids
 
-        assert final_route is not None
+        assert best_route is not None
         final_sel_ids = [
-            pool_ids[i] for i in final_route.selected_indices if 0 <= i < len(pool_ids)
+            best_pool_ids[i] for i in best_route.selected_indices if 0 <= i < len(best_pool_ids)
         ]
         final_sel_texts = [self.retriever.get_document(d) for d in final_sel_ids]
         return SearchResult(
@@ -473,6 +541,178 @@ class MultiHopRetriever:
             selected_texts=final_sel_texts,
             rounds_executed=len(trace),
             stopped_early=stopped_early,
-            final_route=final_route,
+            final_route=best_route,
             trace=trace,
+            best_round_idx=best_round_idx,
         )
+
+    def search_batch(
+        self,
+        questions: Sequence[str],
+        *,
+        batch_size: int = 16,
+        max_rounds: Optional[int] = None,
+        operating_point: Optional[str] = None,
+        selection_policy: Optional[str] = None,
+        initial_doc_ids_list: Optional[Sequence[Sequence[int]]] = None,
+        retain_best_round: Optional[bool] = None,
+    ) -> List[SearchResult]:
+        """Batched multi-round search with physical active-slot compaction across rounds.
+
+        Queries that halt (`stop_search == True`) or yield zero novel expansion hits are
+        physically removed from `active_slots` before the next round so Round `2..T`
+        retriever queries and `router.route_batch(...)` prefills run strictly on remaining
+        unhalted queries.
+        """
+        n = len(questions)
+        if n == 0:
+            return []
+        if initial_doc_ids_list is not None and len(initial_doc_ids_list) != n:
+            raise ValueError(
+                f"questions ({n}) and initial_doc_ids_list ({len(initial_doc_ids_list)}) length mismatch"
+            )
+
+        eff_rounds = self.max_rounds if max_rounds is None else max(1, int(max_rounds))
+        eff_op = self.operating_point if operating_point is None else str(operating_point)
+        eff_pol = self.selection_policy if selection_policy is None else selection_policy
+        eff_retain_best = (
+            self.retain_best_round if retain_best_round is None else bool(retain_best_round)
+        )
+        bm25_ref = self.retriever if isinstance(self.retriever, BM25Index) else None
+        strategy = self._resolve_strategy(eff_rounds)
+        bs = max(1, int(batch_size))
+
+        pool_ids_list: List[List[int]] = []
+        for i, q in enumerate(questions):
+            if initial_doc_ids_list is not None:
+                pool_ids_list.append(
+                    list(dict.fromkeys(int(d) for d in initial_doc_ids_list[i]))[: self.pool_size]
+                )
+            else:
+                pool_ids_list.append(self.retriever.search_text(str(q), k=self.pool_size))
+
+        queried_terms_list: List[set[str]] = [set() for _ in range(n)]
+        expanded_doc_ids_list: List[set[int]] = [set() for _ in range(n)]
+        traces: List[List[SearchRoundTrace]] = [[] for _ in range(n)]
+        stopped_early_flags: List[bool] = [False] * n
+        best_routes: List[Optional[RouteResult]] = [None] * n
+        best_pools: List[List[int]] = [list(p) for p in pool_ids_list]
+        best_round_indices: List[int] = [1] * n
+        best_keys: List[Optional[Tuple[float, float, int]]] = [None] * n
+
+        active_slots: List[int] = list(range(n))
+
+        for round_idx in range(1, eff_rounds + 1):
+            if not active_slots:
+                break
+            is_last_round = round_idx == eff_rounds
+            active_qs = [str(questions[i]) for i in active_slots]
+            active_pools_texts = [
+                [self.retriever.get_document(d) for d in pool_ids_list[i]] for i in active_slots
+            ]
+
+            route_outs = self.router.route_batch(
+                questions=active_qs,
+                candidates_list=active_pools_texts,
+                bm25=bm25_ref,
+                operating_point=eff_op,
+                selection_policy=eff_pol,
+                batch_size=bs,
+                decode_spans=(not is_last_round),
+                bridge_anchor_mode="top4" if strategy == "frontier" else None,
+                return_token_scores=(not is_last_round and strategy == "frontier"),
+            )
+
+            next_active_slots: List[int] = []
+            for slot_pos, item_idx in enumerate(active_slots):
+                route_out = route_outs[slot_pos]
+                pool_ids = pool_ids_list[item_idx]
+                pool_texts = active_pools_texts[slot_pos]
+                sel_doc_ids = [
+                    pool_ids[i] for i in route_out.selected_indices if 0 <= i < len(pool_ids)
+                ]
+
+                if route_out.stop_search:
+                    best_routes[item_idx] = route_out
+                    best_pools[item_idx] = list(pool_ids)
+                    best_round_indices[item_idx] = round_idx
+                    best_keys[item_idx] = _round_retention_key(route_out, round_idx)
+                    if not is_last_round:
+                        stopped_early_flags[item_idx] = True
+                elif eff_retain_best:
+                    key = _round_retention_key(route_out, round_idx)
+                    prev_key = best_keys[item_idx]
+                    if best_routes[item_idx] is None or prev_key is None or key >= prev_key:
+                        best_routes[item_idx] = route_out
+                        best_pools[item_idx] = list(pool_ids)
+                        best_round_indices[item_idx] = round_idx
+                        best_keys[item_idx] = key
+                else:
+                    best_routes[item_idx] = route_out
+                    best_pools[item_idx] = list(pool_ids)
+                    best_round_indices[item_idx] = round_idx
+
+                if is_last_round or route_out.stop_search:
+                    traces[item_idx].append(
+                        SearchRoundTrace(
+                            round_idx=round_idx,
+                            pool_doc_ids=list(pool_ids),
+                            selected_doc_ids=sel_doc_ids,
+                            p_sufficient=route_out.p_sufficient,
+                            stop_search=route_out.stop_search,
+                            bridge_terms=list(route_out.bridge_terms),
+                            expansion_queries=[],
+                            added_doc_ids=[],
+                        )
+                    )
+                    continue
+
+                next_pool_ids, added_ids, expansion_queries = self._expand_pool_for_round(
+                    question=str(questions[item_idx]),
+                    pool_ids=pool_ids,
+                    pool_texts=pool_texts,
+                    route_out=route_out,
+                    strategy=strategy,
+                    queried_terms=queried_terms_list[item_idx],
+                    expanded_doc_ids=expanded_doc_ids_list[item_idx],
+                    bm25_ref=bm25_ref,
+                )
+                traces[item_idx].append(
+                    SearchRoundTrace(
+                        round_idx=round_idx,
+                        pool_doc_ids=list(pool_ids),
+                        selected_doc_ids=sel_doc_ids,
+                        p_sufficient=route_out.p_sufficient,
+                        stop_search=route_out.stop_search,
+                        bridge_terms=list(route_out.bridge_terms),
+                        expansion_queries=expansion_queries,
+                        added_doc_ids=list(added_ids),
+                    )
+                )
+                if added_ids:
+                    pool_ids_list[item_idx] = next_pool_ids
+                    next_active_slots.append(item_idx)
+
+            active_slots = next_active_slots
+
+        results: List[SearchResult] = []
+        for i in range(n):
+            b_route = best_routes[i]
+            assert b_route is not None
+            b_pool = best_pools[i]
+            final_sel_ids = [
+                b_pool[idx] for idx in b_route.selected_indices if 0 <= idx < len(b_pool)
+            ]
+            final_sel_texts = [self.retriever.get_document(d) for d in final_sel_ids]
+            results.append(
+                SearchResult(
+                    selected_doc_ids=final_sel_ids,
+                    selected_texts=final_sel_texts,
+                    rounds_executed=len(traces[i]),
+                    stopped_early=stopped_early_flags[i],
+                    final_route=b_route,
+                    trace=traces[i],
+                    best_round_idx=best_round_indices[i],
+                )
+            )
+        return results

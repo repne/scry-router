@@ -27,6 +27,7 @@ def test_registry_has_all_v1_and_v2_checkpoints() -> None:
         "repne/scry-0.8b-omni-w4w8",
         "repne/Scry2-0.8B",
         "repne/Scry2-4B",
+        "repne/Scry2-4B-W4W8",
     }
 
     assert get_model_spec("v1-0.8b").repo_id == "repne/scry-0.8b-omni"
@@ -34,9 +35,20 @@ def test_registry_has_all_v1_and_v2_checkpoints() -> None:
     assert get_model_spec("v2-0.8b").repo_id == "repne/Scry2-0.8B"
     assert get_model_spec("v2-4b").repo_id == "repne/Scry2-4B"
     assert get_model_spec("Scry2-4B").repo_id == "repne/Scry2-4B"
+    assert get_model_spec("v2-4b-w4w8").repo_id == "repne/Scry2-4B-W4W8"
+    assert get_model_spec("v2-4b-w4w8").quantization == "int4"
+    assert get_model_spec("Scry2-4B-W4W8").repo_id == "repne/Scry2-4B-W4W8"
+    assert get_model_spec("v2-w4w8").repo_id == "repne/Scry2-4B-W4W8"
+    assert get_model_spec("v2-4b-int4").repo_id == "repne/Scry2-4B-W4W8"
     assert len(list_models(version="v1")) == 2
-    assert len(list_models(version="v2")) == 2
-    assert set(MODEL_REGISTRY.keys()) == {"v1-0.8b", "v1-0.8b-w4w8", "v2-0.8b", "v2-4b"}
+    assert len(list_models(version="v2")) == 3
+    assert set(MODEL_REGISTRY.keys()) == {
+        "v1-0.8b",
+        "v1-0.8b-w4w8",
+        "v2-0.8b",
+        "v2-4b",
+        "v2-4b-w4w8",
+    }
 
 
 def test_resolve_checkpoint_downloads_via_hub_and_handles_final_subdir(
@@ -61,6 +73,11 @@ def test_resolve_checkpoint_downloads_via_hub_and_handles_final_subdir(
     resolved_alias = resolve_checkpoint_path("v2-4b", token="hf_test_token")
     assert resolved_alias == parent_dir / "final"
     assert calls[-1]["repo_id"] == "repne/Scry2-4B"
+    assert calls[-1]["token"] == "hf_test_token"
+
+    resolved_w4w8 = resolve_checkpoint_path("v2-4b-w4w8", token="hf_test_token")
+    assert resolved_w4w8 == parent_dir / "final"
+    assert calls[-1]["repo_id"] == "repne/Scry2-4B-W4W8"
     assert calls[-1]["token"] == "hf_test_token"
 
     resolved_repo = resolve_checkpoint_path("repne/Scry2-0.8B", revision="main")
@@ -103,12 +120,13 @@ def test_cli_models_and_info(tmp_path: Path, capsys) -> None:
     rc = cli.main(["models", "--json"])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert len(out) == 4
+    assert len(out) == 5
     assert {row["repo_id"] for row in out} == {
         "repne/scry-0.8b-omni",
         "repne/scry-0.8b-omni-w4w8",
         "repne/Scry2-0.8B",
         "repne/Scry2-4B",
+        "repne/Scry2-4B-W4W8",
     }
 
     model = make_tiny_scry_model(version="v2", num_hidden_layers=12, seed=91)

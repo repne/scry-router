@@ -1,6 +1,12 @@
 """scry-router: Self-contained production zero-decode prefill router for Scry v1 & v2."""
 
+from scry_router.calibration import (
+    clopper_pearson_lower_bound,
+    fit_oof_head2_platt_clopper_pearson,
+    regularized_incomplete_beta,
+)
 from scry_router.config import (
+    BUILTIN_V21_CALIBRATION_PROFILES,
     SENTINEL_ID_LIST,
     SENTINEL_IDS,
     SENTINEL_NAMES,
@@ -10,7 +16,9 @@ from scry_router.config import (
     VALID_QUANTIZATIONS,
     VALID_ROUTER_MODES,
     VALID_SELECTION_POLICIES,
+    ResolvedCalibrationProfile,
     ScryConfig,
+    resolve_calibration_profile,
 )
 from scry_router.ensemble import ScryEnsemble, generate_deterministic_permutations
 from scry_router.model import ScryModel
@@ -71,6 +79,13 @@ __all__ = [
     "PackedInt4Embedding",
     "load_quantized_checkpoint",
     "compute_module_storage_bytes",
+    # Calibration & statistics
+    "ResolvedCalibrationProfile",
+    "BUILTIN_V21_CALIBRATION_PROFILES",
+    "resolve_calibration_profile",
+    "regularized_incomplete_beta",
+    "clopper_pearson_lower_bound",
+    "fit_oof_head2_platt_clopper_pearson",
     # Utilities & constants
     "compute_bayes_prior_prob",
     "generate_deterministic_permutations",

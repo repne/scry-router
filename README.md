@@ -27,14 +27,31 @@ pip install -e ".[fast-kernels]"
 
 ## Checkpoints (v1 & v2)
 
-| Alias | Version | Size | Format | VRAM / Resident | Hugging Face Repo | Architecture |
-| :--- | :---: | :---: | :--- | :---: | :--- | :--- |
-| `v1-0.8b-w4w8` (`v1`) | v1 | 0.8B | Mixed W4/W8 GPTQ | ~533 MiB | `repne/scry-0.8b-omni-w4w8` (`v1.0.0`) | Repeated-query causal FullAttn + Head 1A/2/3 |
-| `v1-0.8b` | v1 | 0.8B | BF16 | ~1.44 GiB | `repne/scry-0.8b-omni` (`v1.0.0`) | Repeated-query causal FullAttn + Head 1A/2/3 |
-| `v2-0.8b` (`v2`) | v2 | 0.8B | BF16 | ~1.45 GiB | `repne/Scry2-0.8B` | Bidirectional FullAttn + Top-8 `162`-subset `LinkSetHead` |
-| `v2-4b` | v2 | 4B | BF16 | ~8.04 GiB | `repne/Scry2-4B` | Bidirectional FullAttn + Top-8 `162`-subset `LinkSetHead` (128 FullAttn heads) |
+| Alias | Version | Size | Format | VRAM / Resident | Solo `d=20 / d=50` | Hugging Face Repo | Architecture |
+| :--- | :---: | :---: | :--- | :---: | :---: | :--- | :--- |
+| `v1-0.8b-w4w8` (`v1`) | v1 | 0.8B | Mixed W4/W8 GPTQ | ~533 MiB | ~21 ms / ~49 ms | `repne/scry-0.8b-omni-w4w8` (`v1.0.0`) | Repeated-query causal FullAttn + Head 1A/2/3 |
+| `v1-0.8b` | v1 | 0.8B | BF16 | ~1.44 GiB | ~20.8 ms / ~49.0 ms | `repne/scry-0.8b-omni` (`v1.0.0`) | Repeated-query causal FullAttn + Head 1A/2/3 |
+| `v2-0.8b` (`v2`) | v2 | 0.8B | BF16 | ~1.5 GiB | 25.0 ms / 64.3 ms | `repne/Scry2-0.8B` | Bidirectional FullAttn + Top-8 `162`-subset `LinkSetHead` |
+| `v2-4b-w4w8` (`v2-w4w8`) | v2 | 4B | Mixed W4/W8 GPTQ | ~2.48 GiB (`2.41 GiB` disk) | 82.1 ms / — | `repne/Scry2-4B-W4W8` | Bidirectional FullAttn + `LinkSetHead` (`<=0.17 pp` BF16 parity) |
+| `v2-4b` | v2 | 4B | BF16 | ~7.85 GiB | 79.4 ms / 229.6 ms | `repne/Scry2-4B` | Bidirectional FullAttn + `LinkSetHead` (128 FullAttn heads) |
 
 > **Tip (faster downloads):** Passing `token="hf_..."` or setting `HF_TOKEN` enables higher Hugging Face Hub download rate limits.
+
+### Benchmark Highlights (Scry v2, 3-Seed Closed-Pool & Reader Transfer)
+
+From the Scry 2 evaluation suite (strictly calibrated on `MuSiQue-tune`, zero fitting on `MuSiQue-eval` or `2Wiki`; solo `bs=1` medians at `600 W`):
+
+| Model / Router | MSQ `d=20` 3–4h (%) | MSQ `d=20` Exact-Set (%) | MSQ `d=50` 3–4h (%) | 2Wiki OOD (%) | `\|Fwd−Rev\|` (pp) | `Qwen4-35B-A3B` EM (`d=50`) | `Llama-3.1-8B` EM (`d=50`) | `35B` E2E Speedup (`d=50 / d=100`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Scry2-4B`** (`head1b_f2` / `f1`) | **78.0** | **75.0** | **65.5** | **95.2** | **0.1** | **53.5** (11.3× comp.) | **43.5** | 1.75× / 2.27× |
+| **`Scry2-0.8B`** (`head1b_f2` / `f1`) | 66.3 | 64.0 | 48.7 | 90.8 | 0.9 | 49.2 (10.9× comp.) | 38.0 | **2.40× / 3.82×** |
+| `QRRanker-4B` (top-4) | 49.4 | 44.4 | 26.6 | 76.0 | 5.8 | 44.4 (9.0× comp.) | 32.8 | 1.92× / 2.69× |
+| `jina-reranker-v3.5` (0.6B, top-4) | 20.8 | 20.8 | 10.1 | 36.4 | 28.2 | 33.4 (8.9× comp.) | 25.2 | — |
+| `bge-reranker-v2-m3` (0.6B) | 14.8 | 15.8 | 7.4 | 25.2 | 0.0 | — | — | — |
+| `stuff_top50` (no routing) | — | — | — | — | — | 40.1 (1.0×) | 21.6 | 1.00× / 1.00× |
+
+- **`Scry2-4B-W4W8` parity:** Compresses `7.85 GiB` BF16 to **`2.48 GiB` resident VRAM** (`2.41 GiB` on disk, `3.17×` VRAM reduction) within **`<= 0.17 pp` max drop** across `MuSiQue-tune` metrics (`82.1 ms` vs. `80.1 ms` BF16 at `d=20`).
+- **Zero-retraining `24L` truncation (`num_layers=24` on `v2-4b`):** Runs in **`60.6 / 162.5 ms`** (`d=20 / d=50`) while retaining **`81.2%` overall (`77.0%` 3–4h)** known-`k` recall at `d=20` and **`66.6%` 3–4h** known-`k` recall at `d=50` (with a tune-fit 9-parameter linear readout per Scry 2 Table 3 Panel B).
 
 ---
 
@@ -64,16 +81,16 @@ Use this matrix to select the right checkpoint, mode, selection policy, and retr
 | Workload / Constraint | Checkpoint | `mode` / Wrapper | `selection_policy` | `operating_point` | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Tight VRAM (~550 MiB) or edge/sidecar, 2-hop RAG** | `v1-0.8b-w4w8` | `fast` (rank-ordered) or `order_invariant` (unordered pools) | `auto` (`head1a_dynamic`) | `always_escalate` (fast local index) or `id_tau_stop` (slow API) | Lowest memory footprint (~533 MiB), ~21 ms/pass at `d=20` |
-| **Default production 2–4 hop RAG (best speed/quality)** | `v2-0.8b` | `fast` (`bs=1` is already bidirectional) | `head1b_f2` (for LLM reader) or `head1b_f1` (exact set) | `always_escalate` (fast local search) or `bayes_prior_pi025` (mixed 1h/multi-hop) | Strong 3–4 hop recall & variable-cardinality exact-set accuracy at ~20 ms |
-| **Low-VRAM `0.8B` with maximum recall (latency budget ~60–80 ms)** | `v2-0.8b` | `ScryEnsemble(router, k_ens=3..4)` | `head1b_f2` / `head1b_f1` | Same as above | Averages 3–4 candidate permutations in one batched forward pass; cuts order variance further without 4B VRAM |
-| **Maximum multi-hop accuracy & long pools (`d=50..100`) ahead of large LLMs** | `v2-4b` | `fast` + `cand_bi_use_flex=True` for `d >= 50` on CUDA | `head1b_f2` (for LLM reader) or `head1b_f1` (exact set) | `always_escalate` or `bayes_prior_pi025` | 128 FullAttn heads; supports `num_layers=24` or `28` to trim ~25% VRAM & latency |
-| **High-throughput offline / batch indexing** | `v2-0.8b` or `v2-4b` | `router.route_batch(..., batch_size=16)` | `head1b_f1` or `head1b_f2` | — | Length-sorted batching minimizes padding waste |
+| **Default production 2–4 hop RAG (best speed/quality)** | `v2-0.8b` | `fast` (`bs=1` is already bidirectional) | `head1b_f2` (for LLM reader) or `head1b_f1` (exact set) | `always_escalate` (fast local search) or `bayes_prior_pi025` (mixed 1h/multi-hop) | Strong 3–4 hop recall & exact-set accuracy at ~25 ms (`2.40× / 3.82×` 35B E2E speedup) |
+| **4B accuracy on tight VRAM (~2.5 GiB) or laptop self-hosting** | `v2-4b-w4w8` | `fast` + `cand_bi_use_flex=True` for `d >= 50` on CUDA | `head1b_f2` (for LLM reader) or `head1b_f1` (exact set) | `always_escalate` or `bayes_prior_pi025` | `3.17×` smaller than BF16 (`2.48 GiB` VRAM, `<=0.17 pp` drop, `~82 ms` at `d=20`); beats `0.8B` ensemble by `+14.2 pp` at `d=50` |
+| **Maximum multi-hop accuracy & long pools (`d=50..100`) ahead of large LLMs** | `v2-4b` | `fast` + `cand_bi_use_flex=True` for `d >= 50` on CUDA | `head1b_f2` (for LLM reader) or `head1b_f1` (exact set) | `always_escalate` or `bayes_prior_pi025` | 128 FullAttn heads (`7.85 GiB` BF16); `num_layers=24` runs in `60.6 / 162.5 ms` (`d=20 / d=50`) with minimal recall loss |
+| **High-throughput offline / batch indexing** | `v2-0.8b`, `v2-4b-w4w8`, or `v2-4b` | `router.route_batch(..., batch_size=16)` | `head1b_f1` or `head1b_f2` | — | Length-sorted batching minimizes padding waste |
 
 ### When Scry Helps (and When It Doesn't)
 - **Original goal (multi-hop retrieval):** Scry was designed, trained, and benchmarked specifically for **linking 2–4 interdependent passages** (multi-hop QA, schema/table join selection, incident triage across logs + deploys, caller → callee → definition code chains) where pairwise cross-encoders miss bridge passages that don't mention the original question.
 - **Pure 1-hop vs. mixed 1-hop + multi-hop traffic:**
-  - **Pure 1-hop semantic similarity:** Prefer a standard bi-encoder or pairwise cross-encoder — they may be faster (depending on model size), are trained on massive 1-hop IR corpora, and don't pay cross-passage prefill overhead when passages can be judged in isolation.
-  - **Mixed 1-hop + multi-hop traffic:** Scry v2 can serve mixed traffic in a single sidecar (v2 training includes `4,000` 1-hop pools so Head 1A ranks the answering passage and Head 2 can stop at Round 1), **with an important calibration caveat**: see [Single-Hop & Mixed-Traffic Calibration Workaround](#single-hop--mixed-traffic-calibration-workaround) below.
+  - **Mixed 1-hop + multi-hop traffic:** Scry v2 supports validated multi-head `"mixed_1hop"` and `"single_hop"` calibration profiles (`calibration_profile="mixed_1hop"` / `"single_hop"`), reaching **`54.4%` Unified Set EM** (vs. `33.8–36.6%` external SOTA) and **`51.4%` `Qwen3.5-4B` Reader EM** (vs. `27.4–38.4%` external SOTA) on `Mixed-1h-4h-dev` (`N = 2,000`), and **`73.5%` zero-shot `SciFact` `nDCG@10`**. See [Single-Hop & Mixed-Traffic Calibration](#single-hop--mixed-traffic-calibration) below.
+  - **Pure raw web keyword snippet search (e.g., `MS MARCO`):** Frozen v2 checkpoints were not trained on raw web keyword snippets, so dedicated 1-hop IR rerankers remain preferred for pure web-snippet keyword search when passages can be judged in isolation.
 - **When to enable early stopping (`operating_point`)**:
   - **`"always_escalate"`**: Best when your retriever is fast and cheap (e.g., in-RAM BM25 or local FAISS taking 2–5 ms) and queries are mostly multi-hop — running round 2 costs ~20 ms and avoids false-early-stop recall loss.
   - **`"id_tau_stop"`**: Best when traffic is roughly 50/50 single-hop vs. multi-hop and your retriever has high latency or per-query API cost.
@@ -90,20 +107,22 @@ from huggingface_hub import snapshot_download
 from scry_router import ScryRouter
 
 # Option A: Built-in preset alias (downloads + caches + loads automatically)
-router = ScryRouter.from_pretrained("v2-4b", device="cuda")          # Scry v2 4B (BF16)
-router = ScryRouter.from_pretrained("v2-0.8b", device="cuda")        # Scry v2 0.8B (BF16)
-router = ScryRouter.from_pretrained("v1-0.8b-w4w8", device="cuda")   # Scry v1 0.8B (W4/W8 GPTQ)
-router = ScryRouter.from_pretrained("v1-0.8b", device="cuda")        # Scry v1 0.8B (BF16)
+router = ScryRouter.from_pretrained("v2-4b-w4w8", device="cuda")     # Scry v2 4B (Mixed W4/W8 GPTQ, ~2.48 GiB)
+router = ScryRouter.from_pretrained("v2-4b", device="cuda")          # Scry v2 4B (BF16, ~7.85 GiB)
+router = ScryRouter.from_pretrained("v2-0.8b", device="cuda")        # Scry v2 0.8B (BF16, ~1.5 GiB)
+router = ScryRouter.from_pretrained("v1-0.8b-w4w8", device="cuda")   # Scry v1 0.8B (W4/W8 GPTQ, ~533 MiB)
+router = ScryRouter.from_pretrained("v1-0.8b", device="cuda")        # Scry v1 0.8B (BF16, ~1.44 GiB)
 
 # Option B: Direct Hugging Face repo ID (optional token for faster Hub downloads)
-router = ScryRouter.from_pretrained("repne/Scry2-4B", device="cuda", token="hf_...")
+router = ScryRouter.from_pretrained("repne/Scry2-4B-W4W8", device="cuda", token="hf_...")
 
 # Option C: Explicit snapshot_download path
-ckpt_dir = snapshot_download("repne/Scry2-4B")
+ckpt_dir = snapshot_download("repne/Scry2-4B-W4W8")
 router = ScryRouter.from_pretrained(ckpt_dir, device="cuda")
 
 # Option D: Layer-truncated / head-chopped variant (e.g. 24L or 28L on 32-layer 4B)
 router = ScryRouter.from_pretrained("v2-4b", num_layers=24, device="cuda")
+router = ScryRouter.from_pretrained("v2-4b-w4w8", num_layers=24, device="cuda")
 router = ScryRouter.from_pretrained("v2-4b", num_layers=24, use_set_head=False, device="cuda")  # Head-1A-only
 ```
 
@@ -111,7 +130,8 @@ router = ScryRouter.from_pretrained("v2-4b", num_layers=24, use_set_head=False, 
 
 ```python
 # Laptop / CPU self-hosting (automatically uses float32 on CPU/MPS):
-router = ScryRouter.from_pretrained("v1-0.8b-w4w8", device="cpu")  # ~533 MiB packed W4/W8
+router = ScryRouter.from_pretrained("v2-4b-w4w8", device="cpu")    # packed W4/W8 4B (~2.41 GiB on disk)
+router = ScryRouter.from_pretrained("v1-0.8b-w4w8", device="cpu")  # packed W4/W8 0.8B (~533 MiB on disk)
 router = ScryRouter.from_pretrained("v2-0.8b", device="cpu")
 ```
 
@@ -155,37 +175,41 @@ out = router.route(question, candidates_50, cand_bi_use_flex=True)
 | `"head1b_f2"` | v2 | Bayes F2-optimal (recall-weighted) subset | **Recommended before an answering LLM** — prefers keeping a borderline gold passage over dropping it |
 | `"head1b_map"` | v2 | Maximum a posteriori subset | Highest exact-match probability under the calibrated subset distribution |
 | `"head1b_fixed_k"` | v2 | Best subset of exact size `top_k` (`1..4`) | When hop count / budget is known in advance |
-| `"head1a_dynamic"` | v1 & v2 | Calibrated Head 1A dynamic-$k$ (`tau_sel`, $k \in [2, 4]$; $k \in [1, 4]$ under `mixed_1hop`/`single_hop`) | Canonical v1 selection mode (or head-chopped `use_set_head=False`) |
+| `"head1a_dynamic"` | v1 & v2 | Calibrated Head 1A dynamic-$k$ (`tau_sel`, $k \in [2, 4]$; $k \in [1, 4]$ under `mixed_1hop`, $k = 1$ under `single_hop`) | Canonical v1 selection mode (or head-chopped `use_set_head=False`) |
 | `"top_k"` | v1 & v2 | Fixed `top_k` passages ranked by Head 1A score | Fixed context budget |
 
-#### Single-Hop & Mixed-Traffic Calibration Workaround
+#### Single-Hop & Mixed-Traffic Calibration
 
-> **Validation Caveat (Temporary Workaround):** Scry's original research goal and evaluation suite are strictly **multi-hop (`|Y+| ∈ {2, 3, 4}`)**; **no pure 1-hop IR benchmark (MS MARCO, NQ, BEIR) has been formally evaluated or used for calibration yet.** Although v2's training schedule included `4,000` single-hop pools (mainly so Head 2 learns when a single passage is sufficient), post-hoc Head-1B calibration ran strictly on multi-hop `musique_dev_tune` (`0` single-hop items), which drove `set_card_bias[0]` (`|S|=1`) down to its `-6.0` floor on the published v2 checkpoints (and `head1a_dynamic` clamps `min_dynamic_k = 2`).
->
-> Clear 1-hop hits often still overcome `-6.0` on their own, but borderline 1-hop queries with a close topical distractor will lean toward returning 2 passages instead of 1.
+Scry v2 ships with **non-mutating, thread-safe multi-head calibration profiles** (`calibration_profile="default" | "mixed_1hop" | "single_hop"`):
 
-Until a dedicated 1-hop/mixed calibration split is benchmarked, `ScryRouter` exposes a **non-mutating, thread-safe runtime workaround** (`calibration_profile` and explicit `set_card_bias`):
+- **Three-tier resolution (zero weight mutation):**
+  1. **`"default"` *(default)*:** Uses the checkpoint's locked multi-hop buffers bit-for-bit (`set_card_bias`, `set_temperature`, `tau_sel`, `min_dynamic_k=2`, `max_dynamic_k=4`, `suff_temperature`, `suff_bias`, `tau_stop`).
+  2. **Checkpoint-local `calibration_profiles.json`:** Automatically loaded from `ckpt_dir / "calibration_profiles.json"` when present (`schema_version = "scry_v21_calibration_profiles_v1"`).
+  3. **Built-in validated v2.1 presets for published `Scry2-4B` / `Scry2-4B-W4W8` & `Scry2-0.8B`:** When no on-disk `calibration_profiles.json` is bundled, full `LinkSetHead` v2 checkpoints automatically apply validated v2.1 multi-head profiles covering **Head 1B** (`set_temperature`, `set_card_bias`), **Head 1A** (`tau_sel`, `min_dynamic_k`, `max_dynamic_k`), and **Head 2** (`suff_temperature`, `suff_bias`, `tau_stop` fitted via **5-fold OOF Platt cross-fitting + 1-sided 90% Clopper-Pearson lower bound `>= 0.90`** on `suff=0` escalation recall over all `N = 2,408` `v21_cal_tune` items). Custom, truncated, or v1 checkpoints cleanly fall back to scalar singleton floors.
 
-| Profile | Effect on Head 1B `set_card_bias[0]` (`|S|=1`) | Effect on `{2,3,4}`-hop biases | `head1a_dynamic` `min_k` | Intended Use |
-| :--- | :--- | :--- | :---: | :--- |
-| `"default"` *(default)* | Checkpoint value (`-6.0` on published v2) | Unchanged | `2` | Locked multi-hop paper behavior |
-| `"mixed_1hop"` | Lifted to `-0.92901` (A4 training prior debias) | Unchanged | `1` | Mixed 1-hop + multi-hop traffic *(temporary workaround)* |
-| `"single_hop"` | Lifted to `0.0` (neutral vs. `|S|=2` gauge pin) | Unchanged | `1` | Predominantly 1-hop traffic *(temporary workaround)* |
+- **Verified Phase-1 dev highlights (`Scry2-4B`, `calibration_profile="mixed_1hop"`, 3-seed means, zero backbone retraining):**
+  - **`Mixed-1h-4h-dev` (`N = 2,000`, `60%` 1-hop / `40%` 2–4-hop):** **`54.4%` Unified Set EM** (vs. `33.8–36.6%` external SOTA rerankers) and **`51.4%` `Qwen3.5-4B` Reader EM** on the short-answer-annotated `NQ(DPR) + MuSiQue(500)` subset (vs. `27.4–38.4%` external SOTA rerankers).
+  - **Zero-shot scientific 1-hop (`SciFact`):** **`73.5%` `nDCG@10`**.
+  - **Caveats (frozen Phase-1 checkpoints):** Frozen v2 checkpoints were not trained on raw web keyword snippets (e.g., `MS MARCO`); for pure web-snippet 1-hop keyword search, dedicated 1-hop IR rerankers remain preferred. On frozen Phase-1 weights, `mixed_1hop` Head 2 halting is conservative (`36.6%` `suff=1` stop rate at `89.8%` `suff=0` escalation recall on Seed 42 with the OOF CP90 threshold) and trades off `-3.57 pp` Exact-Set on `2Wiki-VarCard` vs. `"default"`.
+
+| Profile | Heads Calibrated | `head1a_dynamic` `k` Range | Intended Use |
+| :--- | :--- | :---: | :--- |
+| `"default"` *(default)* | Locked checkpoint buffers (unchanged) | `[2, 4]` | Pure multi-hop RAG / paper parity |
+| `"mixed_1hop"` | Full Heads 1A, 1B (`t_set` + `set_card_bias`), & 2 (5-fold OOF Clopper-Pearson halting) | `[1, 4]` | Mixed 1-hop + multi-hop production traffic |
+| `"single_hop"` | Full Heads 1A, 1B (singleton prior), & 2 (5-fold OOF Clopper-Pearson halting) | `[1, 1]` | Predominantly 1-hop QA / single-passage selection |
 
 ```python
 from scry_router import ScryRouter
 
 # Set a router-wide default for mixed 1-hop + multi-hop traffic (weights are never mutated):
-router = ScryRouter.from_pretrained("v2-4b", calibration_profile="mixed_1hop", device="cuda")
+router = ScryRouter.from_pretrained("v2-4b-w4w8", calibration_profile="mixed_1hop", device="cuda")
 
 # Or override per-request (thread-safe across concurrent requests):
 out = router.route(question, candidates, calibration_profile="single_hop")
 
 # Or pass a custom 4-float set_card_bias fitted on your own validation mix:
-out = router.route(question, candidates, set_card_bias=[-0.5, 0.0, 0.76, 6.0])
+out = router.route(question, candidates, set_card_bias=[5.45, 0.0, 0.34, 5.44])
 ```
-
-Note that lifting `set_card_bias[0]` has **zero effect** on Head-1A ranking or fixed-`k` multi-hop recall, but because it has not been formally validated on a held-out mixed 1-hop + multi-hop benchmark, you should verify it on your own query distribution (especially if strict multi-hop exact-set accuracy matters).
 
 ---
 
@@ -200,7 +224,8 @@ You can either drive round 2 directly inside your own pipeline using `out.stop_s
 3. **Bridge Expansion:** Keeps the top `k_keep` highest-scoring passages and fills the remaining slots with novel hits retrieved using Head 3's extracted bridge terms/spans:
    - **`expansion_strategy="global"` (v1 default for 2 rounds):** Expands using global `AdaSparse` terms + top `GLR-Viterbi` span across the selected anchors.
    - **`expansion_strategy="frontier"` (v2 default / `max_rounds >= 3`):** Tracks which anchor passages and query terms have already been expanded, applies a **hard `0.0×` mask** over previously queried terms (`extract_cand_frontier_bridge`) so Round 3 never re-queries Round 2's bridge entity, and interleaves `Search(Q + bridge)` with focused `Search(bridge)` per unexpanded anchor.
-4. **Final Round:** Reranks the enriched pool and returns `SearchResult` (`selected_doc_ids`, `selected_texts`, `rounds_executed`, `stopped_early`, `trace`).
+4. **Best-Round Retention & Final Round:** With `retain_best_round=True` (default), if a later expansion round pulls in noisy distractors that lower sufficiency (`p_sufficient_operating` / `suff_logit`) without triggering `stop_search`, `MultiHopRetriever` retains the highest-sufficiency earlier round's evidence set (`best_round_idx`) instead of overwriting it.
+5. **Active-Slot Batch Compaction (`search_batch`):** For batched multi-round retrieval, `mh.search_batch(questions, batch_size=16)` physically compacts halted queries (`stop_search=True`) out of the active batch after each round so Round `2..T` retriever calls and GPU `route_batch` prefills run strictly on remaining unhalted queries.
 
 ### Recommended Production Pattern: Wrap Your Existing Retriever (`RetrieverProtocol`)
 
@@ -229,20 +254,24 @@ class ExistingSearchAdapter:
         return self.docs[int(doc_id)]
 
 
-router = ScryRouter.from_pretrained("v2-4b", device="cuda")
+router = ScryRouter.from_pretrained("v2-4b-w4w8", calibration_profile="mixed_1hop", device="cuda")
 mh = MultiHopRetriever(
     router=router,
     retriever=ExistingSearchAdapter(client, docs_by_id),
     pool_size=20,
     k_keep=4,
     max_rounds=3,                         # 2 for 2-hop (v1/v2); 3 for 3–4 hop chains (v2)
-    operating_point="bayes_prior_pi025",  # skip extra rounds on slow/paid search APIs when Round 1 is sufficient
-    selection_policy="head1b_f2",
+    operating_point="id_tau_stop",        # halt Round-1 sufficient 1-hop queries early (OOF Clopper-Pearson Head 2)
+    selection_policy="head1b_f1",
     expansion_strategy="auto",            # "frontier" on v2 / >=3 rounds; "global" on v1 2-round
     max_frontier_anchors=2,
+    retain_best_round=True,               # preserve higher-sufficiency earlier round if expansion degrades pool
 )
 result = mh.search("Which river runs through the birthplace of the director of Inception?")
-print(result.selected_texts)
+print(result.selected_texts, result.best_round_idx)
+
+# Batched multi-round search with active-slot compaction (halted 1-hop queries exit after Round 1):
+batch_results = mh.search_batch(questions, batch_size=16)
 ```
 
 ### Prototyping / Local-Only Fallback: Built-in `BM25Index`
@@ -327,16 +356,16 @@ Upper layers beyond `num_layers` are never allocated on GPU, and `ScryHeads` wei
 scry-router models
 
 # Download a checkpoint (optional --token or HF_TOKEN for higher rate limits)
-scry-router download v2-4b
+scry-router download v2-4b-w4w8
 
 # Inspect checkpoint architecture, version, layer count, quantization & calibration buffers
-scry-router info v2-4b
+scry-router info v2-4b-w4w8
 
 # Route passages from JSON stdin or file (supports --num-layers, --no-set-head, and --calibration-profile)
-scry-router route v1-0.8b-w4w8 --question "..." --candidates-file passages.json
+scry-router route v2-4b-w4w8 --question "..." --candidates-file passages.json
 scry-router route v2-4b --num-layers 24 --question "..." --candidates-file passages.json
-scry-router route v2-4b --calibration-profile mixed_1hop --question "..." --candidates-file passages.json
-scry-router route v2-4b --set-card-bias "-0.93,0.0,0.76,6.0" --question "..." --candidates-file passages.json
+scry-router route v2-4b-w4w8 --calibration-profile mixed_1hop --question "..." --candidates-file passages.json
+scry-router route v2-4b-w4w8 --set-card-bias "-0.93,0.0,0.76,6.0" --question "..." --candidates-file passages.json
 ```
 
 ---

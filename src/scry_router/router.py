@@ -17,7 +17,7 @@ from scry_router.config import (
     VALID_QUANTIZATIONS,
     VALID_ROUTER_MODES,
     VALID_SELECTION_POLICIES,
-    resolve_calibration_overrides,
+    ResolvedCalibrationProfile,
 )
 from scry_router.model import ScryModel
 from scry_router.quantization import (
@@ -201,9 +201,10 @@ class ScryRouter:
 
     Quickstart:
         >>> from scry_router import ScryRouter
-        >>> router = ScryRouter.from_pretrained("v2-4b", device="cuda")
+        >>> router = ScryRouter.from_pretrained("v2-4b-w4w8", device="cuda")   # ~2.48 GiB VRAM
+        >>> router = ScryRouter.from_pretrained("v2-4b", device="cuda")        # ~7.85 GiB BF16
         >>> router = ScryRouter.from_pretrained("v2-4b", num_layers=24, device="cuda")  # truncated 24L
-        >>> router = ScryRouter.from_pretrained("v1-0.8b-w4w8", device="cuda")
+        >>> router = ScryRouter.from_pretrained("v1-0.8b-w4w8", device="cuda") # ~533 MiB VRAM
         >>> out = router.route(question="...", candidates=passages)
     """
 
@@ -232,12 +233,9 @@ class ScryRouter:
                 f"expected one of {VALID_CALIBRATION_PROFILES}"
             )
         # Validate override early so invalid length/NaN fails at construction time.
-        resolve_calibration_overrides(
-            model.set_card_bias,
+        model.resolve_calibration_profile(
             calibration_profile=calibration_profile,
             set_card_bias=set_card_bias,
-            default_min_dynamic_k=model.config.min_dynamic_k,
-            max_size=model.set_head.max_size if model.set_head is not None else model.config.set_max_size,
         )
 
         self.model: ScryModel = model
@@ -324,10 +322,14 @@ class ScryRouter:
         """Load a Scry v1, v2, or layer-truncated router from a directory, preset alias, or HF repo ID.
 
         Args:
-            path_or_model: Preset alias (`"v1-0.8b-w4w8"`, `"v2-0.8b"`, `"v2-4b"`), HF repo ID, or directory.
-            calibration_profile: Runtime cardinality calibration workaround (`"default"`,
-                `"mixed_1hop"`, or `"single_hop"`). Lifts Head-1B's `-6.0` singleton floor
-                and allows `min_dynamic_k=1` without mutating checkpoint weights.
+            path_or_model: Preset alias (`"v1-0.8b-w4w8"`, `"v2-0.8b"`, `"v2-4b"`, `"v2-4b-w4w8"`),
+                HF repo ID, or local directory.
+            calibration_profile: Runtime multi-head calibration profile (`"default"`,
+                `"mixed_1hop"`, or `"single_hop"`). Under `"mixed_1hop"` / `"single_hop"`,
+                resolves overrides across Heads 1A, 1B, and 2 in strict 3-tier priority
+                (checkpoint-local `calibration_profiles.json` > built-in validated v2.1
+                Seed-42 presets for `Scry2-4B` / `Scry2-0.8B` > legacy scalar floor
+                fallback) without mutating checkpoint weights.
             set_card_bias: Optional explicit 4-float override for Head-1B `set_card_bias`.
             num_layers: Optional top-layer truncation (e.g. `24` or `28` on a 32-layer 4B checkpoint)
                 to drop upper transformer layers before moving weights to GPU.
@@ -394,7 +396,7 @@ class ScryRouter:
         if eff_quant == "int4":
             raise ValueError(
                 f"{cdir} is a BF16 checkpoint (no packed W4/W8 weights found); "
-                "load a published W4/W8 checkpoint (e.g. 'v1-0.8b-w4w8') or pass quantization='auto'."
+                "load a published W4/W8 checkpoint (e.g. 'v2-4b-w4w8' or 'v1-0.8b-w4w8') or pass quantization='auto'."
             )
 
         model = ScryModel.from_checkpoint(
@@ -440,33 +442,47 @@ class ScryRouter:
     def heads(self) -> Any:
         return self.model.heads
 
+    def resolved_calibration_profile(
+        self,
+        calibration_profile: Optional[str] = None,
+        set_card_bias: Optional[Sequence[float]] = None,
+    ) -> ResolvedCalibrationProfile:
+        """Return the resolved multi-head calibration profile for this router (or an override)."""
+        eff_prof = self.calibration_profile if calibration_profile is None else str(calibration_profile)
+        eff_bias = (
+            self.set_card_bias_override
+            if (set_card_bias is None and calibration_profile is None)
+            else set_card_bias
+        )
+        return self.model.resolve_calibration_profile(
+            calibration_profile=eff_prof,
+            set_card_bias=eff_bias,
+        )
+
     @property
     def tau_sel(self) -> float:
-        return self.model.tau_sel
+        cal = self.resolved_calibration_profile()
+        return float(cal.tau_sel) if cal.tau_sel is not None else self.model.tau_sel
 
     @property
     def tau_stop(self) -> float:
-        return self.model.tau_stop
+        cal = self.resolved_calibration_profile()
+        return float(cal.tau_stop) if cal.tau_stop is not None else self.model.tau_stop
 
     @property
     def set_temperature(self) -> float:
-        return self.model.set_temperature
+        cal = self.resolved_calibration_profile()
+        return (
+            float(cal.set_temperature)
+            if cal.set_temperature is not None
+            else self.model.set_temperature
+        )
 
     @property
     def set_card_bias(self) -> List[float]:
         """Effective Head-1B `set_card_bias` accounting for the active `calibration_profile` / override."""
-        override, _ = resolve_calibration_overrides(
-            self.model.set_card_bias,
-            calibration_profile=self.calibration_profile,
-            set_card_bias=self.set_card_bias_override,
-            default_min_dynamic_k=self.model.config.min_dynamic_k,
-            max_size=(
-                self.model.set_head.max_size
-                if self.model.set_head is not None
-                else self.model.config.set_max_size
-            ),
-        )
-        return list(override) if override is not None else self.model.set_card_bias
+        cal = self.resolved_calibration_profile()
+        return list(cal.set_card_bias) if cal.set_card_bias is not None else self.model.set_card_bias
 
     def set_calibration_profile(
         self,
@@ -474,16 +490,9 @@ class ScryRouter:
         set_card_bias: Optional[Sequence[float]] = None,
     ) -> "ScryRouter":
         """Configure the default runtime calibration profile / `set_card_bias` override (thread-safe)."""
-        resolve_calibration_overrides(
-            self.model.set_card_bias,
+        self.model.resolve_calibration_profile(
             calibration_profile=calibration_profile,
             set_card_bias=set_card_bias,
-            default_min_dynamic_k=self.model.config.min_dynamic_k,
-            max_size=(
-                self.model.set_head.max_size
-                if self.model.set_head is not None
-                else self.model.config.set_max_size
-            ),
         )
         lock = getattr(self.model, "_forward_lock", None)
         bias_list = [float(x) for x in set_card_bias] if set_card_bias is not None else None
@@ -536,9 +545,10 @@ class ScryRouter:
         )
         selected_texts = [cand_texts[i] for i in selected_indices]
         p_suff = float(raw["p_sufficient"])
+        eff_tau_stop = float(raw.get("effective_tau_stop", self.tau_stop))
         stop_search, p_suff_op = _compute_operating_decision(
             p_suff=p_suff,
-            tau_stop_id=self.tau_stop,
+            tau_stop_id=eff_tau_stop,
             operating_point=operating_point,
             pi_live=pi_live,
             pi_cal=pi_cal,

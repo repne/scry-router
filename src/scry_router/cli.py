@@ -85,7 +85,16 @@ def _cmd_info(args: argparse.Namespace) -> int:
         "quantization": "int4" if is_quant else "bf16",
         "has_scry_heads": (cdir / "scry_heads.pt").is_file(),
         "has_scry_set_head": (cdir / "scry_set_head.pt").is_file(),
+        "has_calibration_profiles": (cdir / "calibration_profiles.json").is_file(),
     }
+    if info["has_calibration_profiles"]:
+        cp = json.loads((cdir / "calibration_profiles.json").read_text(encoding="utf-8"))
+        if isinstance(cp, dict):
+            info["calibration_profiles"] = [
+                k for k in VALID_CALIBRATION_PROFILES if isinstance(cp.get(k), dict)
+            ]
+            if "schema_version" in cp:
+                info["calibration_profiles_schema"] = cp["schema_version"]
     bb_cfg_path = (
         cdir / "backbone_config" / "config.json" if is_quant else cdir / "backbone" / "config.json"
     )

@@ -15,7 +15,12 @@ Instead of autoregressively generating reasoning chains, relevance labels, or fo
 3. **Zero-Decode Bridge Extraction for Next-Hop Search (Head 3):**
    - Extracts missing bridge entities/terms directly from prefill attention using `AdaSparse` (top-K IDF-weighted sparse terms) and a 2-state `GLR-Viterbi` span decoder—with per-anchor frontier tracking and hard `0.0×` masking of previously queried terms so multi-round (`2–3` round) searches advance along the chain rather than re-querying earlier hops.
 
-It ships as BF16 (`0.8B` ~1.45 GiB, `4B` ~8.04 GiB) or packed mixed `W4/W8` quantized checkpoints, supports dynamic top-layer truncation (e.g., loading 24 of 32 layers on `4B`), and runs on GPU (`SDPA` / leaf-compiled `flex_attention` for long pools) or self-hosted laptop CPU.
+It ships as BF16 (`Scry2-0.8B` `~1.5 GiB`, `Scry2-4B` `7.85 GiB`) and packed mixed `W4/W8` GPTQ (`Scry2-4B-W4W8`, `2.48 GiB` resident VRAM / `2.41 GiB` on disk, `<= 0.17 pp` BF16 parity), supports dynamic top-layer truncation (e.g., `24L` on `4B` runs in `60.6 / 162.5 ms` at `d=20 / d=50`), and runs on GPU (`SDPA` / leaf-compiled `flex_attention` for long pools) or self-hosted laptop CPU.
+
+**Key Verified Metrics (`scry-2-paper`, 3-seed):**
+- **Closed-pool `MuSiQue-eval`:** `Scry2-4B` reaches `78.0%` 3–4h / `75.0%` Exact-Set at `d=20` and `65.5%` 3–4h at `d=50` (vs. `49.4% / 26.6%` for `QRRanker-4B` and `20.8% / 10.1%` for `jina-reranker-v3.5`).
+- **Zero-shot `2Wiki` OOD & order symmetry:** `95.2%` (`4B`) and `90.8%` (`0.8B`), with single-pass `|Fwd - Rev|` asymmetry down to `0.07 pp` (`4B`) and `0.90 pp` (`0.8B`).
+- **Frozen reader transfer (`d=50`, `N=1,209`):** `Scry2-4B` (`head1b_f2`) lifts `Qwen4-35B-A3B` EM from `40.1%` (`stuff_top50`) to **`53.5%`** (`11.3×` token compression, `1.75× / 2.27×` single-query E2E speedup at `d=50 / d=100`) and `Llama-3.1-8B` EM from `21.6%` to **`43.5%`**; `Scry2-0.8B` achieves **`49.2%`** (`35B`) / **`38.0%`** (`Llama-8B`) with **`2.40× / 3.82×`** E2E speedup.
 
 ---
 

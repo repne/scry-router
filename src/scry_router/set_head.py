@@ -250,6 +250,7 @@ class LinkSetHead(nn.Module):
         num_key_value_groups: int,
         scaling: float,
         card_bias_override: Optional[Sequence[float]] = None,
+        temperature_override: Optional[float] = None,
     ) -> SetHeadOutputs:
         pi, slot_valid, sorted_scores = self.select_top_candidates(cand_scores, cand_valid_mask)
         u, tok_in_slot = self.pool_candidate_vectors(h_last, s_t, token_to_cand, pi, slot_valid)
@@ -322,7 +323,10 @@ class LinkSetHead(nn.Module):
         subset_logits = torch.where(
             subset_valid, raw_logits.float() + card_bias_per_sub.unsqueeze(0), neg_fill
         )
-        temp = self.set_temperature.clamp(min=1e-3)
+        if temperature_override is not None:
+            temp: Any = max(float(temperature_override), 1e-3)
+        else:
+            temp = self.set_temperature.clamp(min=1e-3)
         log_probs = torch.log_softmax(subset_logits / temp, dim=-1)
 
         return SetHeadOutputs(

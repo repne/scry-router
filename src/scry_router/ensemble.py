@@ -14,7 +14,8 @@ from scry_router.config import (
     SET_MAX_SIZE,
     SET_TOP_M,
     VALID_BRIDGE_ANCHOR_MODES,
-    resolve_calibration_overrides,
+    ResolvedCalibrationProfile,
+    resolve_calibration_profile,
 )
 from scry_router.decoders import (
     ADA_CFG,
@@ -124,18 +125,28 @@ class ScryEnsemble:
 
     @property
     def tau_sel(self) -> float:
-        return float(self.model.tau_sel)
+        cal = self._resolve_cal()[2]
+        return float(cal.tau_sel) if cal.tau_sel is not None else float(self.model.tau_sel)
 
     @property
     def tau_stop(self) -> float:
-        return float(self.model.tau_stop)
+        cal = self._resolve_cal()[2]
+        return float(cal.tau_stop) if cal.tau_stop is not None else float(self.model.tau_stop)
 
     @property
     def set_temperature(self) -> float:
-        return float(getattr(self.model, "set_temperature", 1.0))
+        cal = self._resolve_cal()[2]
+        return (
+            float(cal.set_temperature)
+            if cal.set_temperature is not None
+            else float(getattr(self.model, "set_temperature", 1.0))
+        )
 
     @property
     def set_card_bias(self) -> List[float]:
+        cal = self._resolve_cal()[2]
+        if cal.set_card_bias is not None:
+            return list(cal.set_card_bias)
         return list(getattr(self.model, "set_card_bias", [0.0, 0.0, 0.0, 0.0]))
 
     def resolve_k_ens(self, pool_size: int, override: Optional[int] = None) -> int:
@@ -147,6 +158,37 @@ class ScryEnsemble:
             return self.k_ens_by_depth[int(pool_size)]
         nearest_d = min(self.k_ens_by_depth.keys(), key=lambda d: abs(d - int(pool_size)))
         return self.k_ens_by_depth[nearest_d]
+
+    def _resolve_cal(
+        self,
+        calibration_profile: Optional[str] = None,
+        set_card_bias: Optional[Sequence[float]] = None,
+    ) -> Tuple[str, Optional[Sequence[float]], ResolvedCalibrationProfile]:
+        eff_cal_profile = (
+            self.calibration_profile if calibration_profile is None else str(calibration_profile)
+        )
+        eff_card_bias = (
+            self.set_card_bias_override
+            if (set_card_bias is None and calibration_profile is None)
+            else set_card_bias
+        )
+        if hasattr(self.model, "resolve_calibration_profile"):
+            cal = self.model.resolve_calibration_profile(
+                calibration_profile=eff_cal_profile,
+                set_card_bias=eff_card_bias,
+            )
+        else:
+            cal = resolve_calibration_profile(
+                base_card_bias=list(getattr(self.model, "set_card_bias", [0.0, 0.0, 0.0, 0.0])),
+                calibration_profile=eff_cal_profile,
+                set_card_bias=eff_card_bias,
+                has_set_head=(self.set_head is not None),
+                order_mode=getattr(getattr(self.model, "config", None), "order_mode", None),
+                default_min_dynamic_k=self.model.config.min_dynamic_k,
+                default_max_dynamic_k=self.model.config.max_dynamic_k,
+                max_size=int(self._tables.max_size),
+            )
+        return eff_cal_profile, eff_card_bias, cal
 
     @torch.inference_mode()
     def predict_pool(
@@ -167,20 +209,12 @@ class ScryEnsemble:
     ) -> Dict[str, Any]:
         del use_compiled, bidir_ensemble
         self.model.eval()
-        eff_cal_profile = (
-            self.calibration_profile if calibration_profile is None else str(calibration_profile)
+        eff_cal_profile, eff_card_bias, cal = self._resolve_cal(
+            calibration_profile=calibration_profile,
+            set_card_bias=set_card_bias,
         )
-        eff_card_bias = (
-            self.set_card_bias_override
-            if (set_card_bias is None and calibration_profile is None)
-            else set_card_bias
-        )
-        _, eff_min_dynamic_k = resolve_calibration_overrides(
-            self.set_card_bias,
-            calibration_profile=eff_cal_profile,
-            set_card_bias=eff_card_bias,
-            default_min_dynamic_k=self.model.config.min_dynamic_k,
-            max_size=int(self._tables.max_size),
+        eff_tau_stop = (
+            float(cal.tau_stop) if cal.tau_stop is not None else float(self.model.tau_stop)
         )
         cands_list = list(candidates)
         k_count = len(cands_list)
@@ -192,6 +226,7 @@ class ScryEnsemble:
                 "p_sufficient": 0.0,
                 "suff_logit": -1e4,
                 "stop_search": False,
+                "effective_tau_stop": eff_tau_stop,
                 "bridge_terms": [],
                 "spans": [],
                 "k_ens": 0,
@@ -254,7 +289,7 @@ class ScryEnsemble:
             glr_cfg=glr_cfg,
             decode_spans=decode_spans,
             bridge_anchor_mode=bridge_anchor_mode,
-            min_dynamic_k=eff_min_dynamic_k,
+            cal=cal,
         )
 
     def _aggregate_perm_preds(
@@ -269,7 +304,7 @@ class ScryEnsemble:
         glr_cfg: Optional[Dict[str, Any]] = None,
         decode_spans: bool = True,
         bridge_anchor_mode: Optional[str] = None,
-        min_dynamic_k: Optional[int] = None,
+        cal: Optional[ResolvedCalibrationProfile] = None,
     ) -> Dict[str, Any]:
         eff_anchor_mode = (
             str(getattr(getattr(self.model, "config", None), "bridge_anchor_mode", "dynamic"))
@@ -291,7 +326,12 @@ class ScryEnsemble:
         cand_meta: Dict[int, Tuple[str, List[Tuple[int, int]]]] = {}
 
         has_set = getattr(self.model, "set_head", None) is not None
-        t_set = max(self.set_temperature, 1e-4)
+        t_set = max(
+            float(cal.set_temperature)
+            if (cal is not None and cal.set_temperature is not None)
+            else float(getattr(self.model, "set_temperature", 1.0)),
+            1e-4,
+        )
         orig_subset_prob_sum: Dict[Tuple[int, ...], float] = {}
 
         for p_idx, (perm, pred) in enumerate(zip(perms, per_pass_preds)):
@@ -368,23 +408,36 @@ class ScryEnsemble:
         probs_avg = [float(x) for x in (probs_sum * inv_k).tolist()]
         suff_logit_avg = float(suff_logit_sum * inv_k)
 
-        temp_s = max(float(self.model.heads.suff_temperature.detach().cpu().item()), 1e-3)
-        bias_s = float(self.model.heads.suff_bias.detach().cpu().item())
+        temp_s = max(
+            float(cal.suff_temperature)
+            if (cal is not None and cal.suff_temperature is not None)
+            else float(self.model.heads.suff_temperature.detach().cpu().item()),
+            1e-3,
+        )
+        bias_s = (
+            float(cal.suff_bias)
+            if (cal is not None and cal.suff_bias is not None)
+            else float(self.model.heads.suff_bias.detach().cpu().item())
+        )
         p_suff = _stable_sigmoid((suff_logit_avg + bias_s) / temp_s)
-        tau_sel = self.tau_sel
-        tau_stop = self.tau_stop
+        tau_sel = (
+            float(cal.tau_sel)
+            if (cal is not None and cal.tau_sel is not None)
+            else float(self.model.tau_sel)
+        )
+        tau_stop = (
+            float(cal.tau_stop)
+            if (cal is not None and cal.tau_stop is not None)
+            else float(self.model.tau_stop)
+        )
         stop_search = bool(p_suff >= tau_stop)
 
         selected_dynamic = select_dynamic_k(
             scores=scores_avg,
             probs=probs_avg,
             tau_sel=tau_sel,
-            min_k=(
-                self.model.config.min_dynamic_k
-                if min_dynamic_k is None
-                else int(min_dynamic_k)
-            ),
-            max_k=self.model.config.max_dynamic_k,
+            min_k=(cal.min_dynamic_k if cal is not None else self.model.config.min_dynamic_k),
+            max_k=(cal.max_dynamic_k if cal is not None else self.model.config.max_dynamic_k),
         )
 
         bridge_terms: List[Tuple[str, float]] = []
@@ -485,6 +538,7 @@ class ScryEnsemble:
             "p_sufficient": p_suff,
             "suff_logit": suff_logit_avg,
             "stop_search": stop_search,
+            "effective_tau_stop": tau_stop,
             "bridge_terms": bridge_terms,
             "spans": spans_all,
             "k_ens": int(eff_k_ens),
@@ -548,20 +602,12 @@ class ScryEnsemble:
         set_card_bias: Optional[Sequence[float]] = None,
     ) -> List[Dict[str, Any]]:
         """Cross-pool batched ensemble inference."""
-        eff_cal_profile = (
-            self.calibration_profile if calibration_profile is None else str(calibration_profile)
+        eff_cal_profile, eff_card_bias, cal = self._resolve_cal(
+            calibration_profile=calibration_profile,
+            set_card_bias=set_card_bias,
         )
-        eff_card_bias = (
-            self.set_card_bias_override
-            if (set_card_bias is None and calibration_profile is None)
-            else set_card_bias
-        )
-        _, eff_min_dynamic_k = resolve_calibration_overrides(
-            self.set_card_bias,
-            calibration_profile=eff_cal_profile,
-            set_card_bias=eff_card_bias,
-            default_min_dynamic_k=self.model.config.min_dynamic_k,
-            max_size=int(self._tables.max_size),
+        eff_tau_stop = (
+            float(cal.tau_stop) if cal.tau_stop is not None else float(self.model.tau_stop)
         )
         n = len(questions)
         if n == 0:
@@ -631,6 +677,7 @@ class ScryEnsemble:
                         "p_sufficient": 0.0,
                         "suff_logit": -1e4,
                         "stop_search": False,
+                        "effective_tau_stop": eff_tau_stop,
                         "bridge_terms": [],
                         "spans": [],
                         "k_ens": 0,
@@ -648,7 +695,7 @@ class ScryEnsemble:
                     glr_cfg=glr_cfg,
                     decode_spans=decode_spans,
                     bridge_anchor_mode=bridge_anchor_mode,
-                    min_dynamic_k=eff_min_dynamic_k,
+                    cal=cal,
                 )
             )
         return out

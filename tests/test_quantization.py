@@ -13,6 +13,7 @@ from scry_router import (
     PackedInt4Embedding,
     PackedInt4Linear,
     PackedInt8Linear,
+    ScryModel,
     ScryRouter,
 )
 from scry_router.quantization import dequantize_int4_asym
@@ -74,6 +75,18 @@ def test_load_packed_w4w8_checkpoint_and_layer_truncation(version: str, tmp_path
     assert emb_out.dtype == torch.float32
     res = loaded.route(q, cands)
     assert len(res.scores) == 9 and len(res.selected_indices) >= 1
+
+    # Direct ScryModel.from_checkpoint auto-dispatches packed W4/W8 checkpoints too
+    direct_model = ScryModel.from_checkpoint(
+        qdir,
+        tokenizer=model.tokenizer,
+        local_files_only=True,
+    )
+    assert direct_model.version == version
+    direct_pred = direct_model.predict_pool(q, cands)
+    torch.testing.assert_close(
+        torch.tensor(direct_pred["scores"]), torch.tensor(res.scores), atol=1e-5, rtol=1e-5
+    )
 
     # Dynamic top-layer truncation on packed W4/W8 checkpoint
     loaded_trunc = ScryRouter.from_pretrained(
