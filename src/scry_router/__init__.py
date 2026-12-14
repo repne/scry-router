@@ -1,4 +1,4 @@
-"""scry-router: Self-contained production zero-decode prefill router for Scry v2 & v2.1."""
+"""scry-router: Self-contained production zero-decode prefill router for Scry v2.1."""
 
 from scry_router.calibration import (
     clopper_pearson_lower_bound,
@@ -6,7 +6,6 @@ from scry_router.calibration import (
     regularized_incomplete_beta,
 )
 from scry_router.config import (
-    BUILTIN_V21_CALIBRATION_PROFILES,
     SENTINEL_ID_LIST,
     SENTINEL_IDS,
     SENTINEL_NAMES,
@@ -49,7 +48,7 @@ from scry_router.retrieval import (
 )
 from scry_router.router import RouteResult, ScryRouter, compute_bayes_prior_prob
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 __all__ = [
     "__version__",
@@ -59,7 +58,7 @@ __all__ = [
     "ScryEnsemble",
     "ScryModel",
     "ScryConfig",
-    # Registry & downloads (v2 & v2.1)
+    # Registry & downloads (v2.1)
     "ModelSpec",
     "MODEL_REGISTRY",
     "list_models",
@@ -82,7 +81,6 @@ __all__ = [
     "compute_module_storage_bytes",
     # Calibration & statistics
     "ResolvedCalibrationProfile",
-    "BUILTIN_V21_CALIBRATION_PROFILES",
     "resolve_calibration_profile",
     "regularized_incomplete_beta",
     "clopper_pearson_lower_bound",

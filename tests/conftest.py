@@ -140,8 +140,8 @@ def make_tiny_scry_model(
         seed=seed,
     )
     sids = resolve_sentinel_ids_for_vocab(vocab_size)
-    cfg = ScryConfig.v2(
-        model_id="tiny-qwen35-v2",
+    cfg = ScryConfig.v21(
+        model_id="tiny-qwen35-v21",
         sentinel_ids=sids,
         use_set_head=bool(use_set_head),
         set_d_model=32,

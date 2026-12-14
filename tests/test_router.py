@@ -1,4 +1,4 @@
-"""Tests for ScryRouter across Scry v2 / v2.1 and layer-truncated / head-chopped variants."""
+"""Tests for ScryRouter across Scry v2.1 and layer-truncated / head-chopped variants."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from tests.conftest import (
 def test_router_fast_mode_and_removed_v1_modes_rejected(use_set_head: bool) -> None:
     model = make_tiny_scry_model(use_set_head=use_set_head, seed=21)
     router = ScryRouter.from_model(model, mode="fast")
-    assert router.version == "v2"
+    assert router.version == "v2.1"
 
     cands = make_sample_candidates(10)
     q = "Where was the director of Inception born?"
@@ -28,7 +28,7 @@ def test_router_fast_mode_and_removed_v1_modes_rejected(use_set_head: bool) -> N
     assert isinstance(out_fast, RouteResult)
     assert out_fast.selected_indices == out_fast["selected_indices"]
     assert out_fast.selected_texts == out_fast["selected_texts"]
-    assert out_fast.version == "v2"
+    assert out_fast.version == "v2.1"
     assert out_fast.stop_search is False
     assert len(out_fast.scores) == 10
     assert len(out_fast.probs) == 10
@@ -115,7 +115,7 @@ def test_bf16_checkpoint_reload_and_layer_truncation(use_set_head: bool, tmp_pat
         tokenizer=model.tokenizer,
         local_files_only=True,
     )
-    assert reloaded.version == "v2"
+    assert reloaded.version == "v2.1"
     assert reloaded.num_layers == 12
     out_after = reloaded.route(q, cands)
     torch.testing.assert_close(

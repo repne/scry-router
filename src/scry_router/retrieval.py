@@ -209,7 +209,7 @@ def _interleave_unique(
 
 
 class MultiHopRetriever:
-    """Zero-decode multi-round retriever for Scry v2 & v2.1 (frontier and global expansion).
+    """Zero-decode multi-round retriever for Scry v2.1 (frontier & global expansion, batch compaction).
 
     Works with `BM25Index` or any custom retriever implementing `RetrieverProtocol`
     (`search_text(query, k, exclude_ids)` + `get_document(doc_id)`).

@@ -1,4 +1,4 @@
-"""Configuration dataclasses and runtime constants for Scry v2 & v2.1."""
+"""Configuration dataclasses and runtime constants for Scry v2.1."""
 
 from __future__ import annotations
 
@@ -54,8 +54,8 @@ VALID_SET_DECODE_UTILITIES: Tuple[str, ...] = (
     "u_1_4",
 )
 
-# Legacy fallback floors for Head-1B `set_card_bias[0]` (|S|=1) when neither
-# checkpoint-local `calibration_profiles.json` nor a built-in validated v2.1 preset applies.
+# Fallback floors for Head-1B `set_card_bias[0]` (|S|=1) when a custom/synthetic
+# checkpoint does not bundle `calibration_profiles.json`.
 MIXED_1HOP_SINGLETON_BIAS_FLOOR: float = -0.92901
 SINGLE_HOP_SINGLETON_BIAS_FLOOR: float = 0.0
 
@@ -63,84 +63,6 @@ SET_TOP_M = 8
 SET_MAX_SIZE = 4
 
 CALIBRATION_PROFILES_SCHEMA_VERSION = "scry_v21_calibration_profiles_v1"
-
-# Built-in validated Scry v2.1 Seed-42 calibration profiles for published checkpoints
-# (`repne/Scry2-4B`, `repne/Scry2-4B-W4W8`, and `repne/Scry2-0.8B`).
-# Head 1B (`set_temperature`, `set_card_bias`) and Head 1A (`tau_sel`, `min/max_dynamic_k`)
-# come from `v21_cal_fit_val_80_20`; Head 2 (`suff_temperature`, `suff_bias`, `tau_stop`)
-# comes from 5-fold OOF Platt cross-fitting on all N=2,408 `v21_cal_tune` items
-# (1,204 suff=1 + 1,204 suff=0, zero dev/sealed items) with 1-sided 90% Clopper-Pearson
-# lower bound >= 0.90 on suff=0 escalation recall.
-BUILTIN_V21_CALIBRATION_PROFILES: Dict[str, Dict[str, Dict[str, Any]]] = {
-    "scry_v2_4b": {
-        "mixed_1hop": {
-            "source": "builtin_v21:scry_v2_4b_seed42_oof_cp90",
-            "set_temperature": 2.6785476038599323,
-            "set_card_bias": (
-                5.450255691165469,
-                0.0,
-                0.3364437145745325,
-                5.437678577583476,
-            ),
-            "tau_sel": 0.24,
-            "min_dynamic_k": 1,
-            "max_dynamic_k": 4,
-            "suff_temperature": 4.286676410000162,
-            "suff_bias": 0.5688039071628767,
-            "tau_stop": 0.7407819097894468,
-        },
-        "single_hop": {
-            "source": "builtin_v21:scry_v2_4b_seed42_single_hop_oof_cp90",
-            "set_temperature": 2.6785476038599323,
-            "set_card_bias": (
-                16.7682735443279,
-                0.0,
-                0.30524799547865333,
-                6.013009018686553,
-            ),
-            "tau_sel": 0.24,
-            "min_dynamic_k": 1,
-            "max_dynamic_k": 1,
-            "suff_temperature": 4.286676410000162,
-            "suff_bias": 0.5688039071628767,
-            "tau_stop": 0.7407819097894468,
-        },
-    },
-    "scry_v2_08b": {
-        "mixed_1hop": {
-            "source": "builtin_v21:scry_v2_08b_seed42_oof_cp90",
-            "set_temperature": 2.431427985281884,
-            "set_card_bias": (
-                2.5975298156610522,
-                0.0,
-                -0.6233323009173651,
-                2.7128690559585356,
-            ),
-            "tau_sel": 0.65,
-            "min_dynamic_k": 1,
-            "max_dynamic_k": 4,
-            "suff_temperature": 3.9665889725375454,
-            "suff_bias": 0.8958100302498674,
-            "tau_stop": 0.7043723903382828,
-        },
-        "single_hop": {
-            "source": "builtin_v21:scry_v2_08b_seed42_single_hop_oof_cp90",
-            "set_temperature": 2.431427985281884,
-            "set_card_bias": (
-                12.871360792733416,
-                0.0,
-                -0.6516499400444088,
-                3.235120194324244,
-            ),
-            "tau_sel": 0.65,
-            "min_dynamic_k": 1,
-            "max_dynamic_k": 1,
-            "suff_temperature": 3.9665889725375454,
-            "suff_bias": 0.8958100302498674,
-            "tau_stop": 0.7043723903382828,
-        },
-    },
-}
 
 
 @dataclass(frozen=True)
@@ -212,49 +134,26 @@ def _first_non_none(mapping: Dict[str, Any], *keys: str) -> Any:
     return None
 
 
-def _match_builtin_v21_preset_key(
-    *,
-    base_card_bias: Sequence[float],
-    has_set_head: bool,
-    num_layers: Optional[int],
-    hidden_size: Optional[int],
-    order_mode: Optional[str] = None,
-) -> Optional[str]:
-    if has_set_head:
-        if not base_card_bias or abs(float(base_card_bias[0]) - (-6.0)) >= 1e-3:
-            return None
-    elif order_mode != "cand_bi_fullattn":
-        return None
-    if num_layers == 32 and hidden_size == 2560:
-        return "scry_v2_4b"
-    if num_layers == 24 and hidden_size == 1024:
-        return "scry_v2_08b"
-    return None
-
-
 def resolve_calibration_profile(
     base_card_bias: Sequence[float],
     *,
     calibration_profile: str = "default",
     set_card_bias: Optional[Sequence[float]] = None,
     checkpoint_profiles: Optional[Dict[str, Any]] = None,
-    has_set_head: bool = True,
-    num_layers: Optional[int] = None,
-    hidden_size: Optional[int] = None,
-    order_mode: Optional[str] = None,
     default_min_dynamic_k: int = 2,
     default_max_dynamic_k: int = 4,
     max_size: int = SET_MAX_SIZE,
 ) -> ResolvedCalibrationProfile:
-    """Resolve full multi-head calibration overrides in strict 3-tier priority order.
+    """Resolve full multi-head calibration overrides without mutating checkpoint weights.
 
     Priority:
-      0. `"default"` (with `set_card_bias=None`): exact checkpoint native buffers (`None` overrides).
-      1. Checkpoint-local `calibration_profiles.json` entry (when loaded onto `ScryModel`).
-      2. Built-in validated v2.1 Seed-42 presets for published `Scry2-4B` / `Scry2-0.8B`
-         (full un-truncated v2 checkpoints with `-6.0` multi-hop singleton floor, or head-chopped
-         `cand_bi_fullattn` v2 checkpoints for Head 1A + Head 2).
-      3. Legacy floor fallback (`MIXED_1HOP_SINGLETON_BIAS_FLOOR` / `SINGLE_HOP_SINGLETON_BIAS_FLOOR`).
+      0. `"default"` (with `set_card_bias=None`): exact checkpoint native buffers (`None` overrides,
+         `"bayes_f1"`).
+      1. Checkpoint-local `calibration_profiles.json` entry (bundled in all Scry v2.1 checkpoints,
+         providing calibrated Heads 1A, 1B + `u_1_4`, and Head 2 OOF Clopper-Pearson halting).
+      2. Scalar singleton floor fallback (`MIXED_1HOP_SINGLETON_BIAS_FLOOR` /
+         `SINGLE_HOP_SINGLETON_BIAS_FLOOR`) for custom/synthetic checkpoints without
+         `calibration_profiles.json`.
 
     If `set_card_bias` is explicitly provided, it overrides the resolved profile's `set_card_bias`
     while preserving all other active profile fields.
@@ -323,39 +222,7 @@ def resolve_calibration_profile(
             tau_stop=_validate_finite_scalar(raw_tau_stop, "tau_stop"),
         )
 
-    # Tier 2: built-in validated v2.1 Seed-42 preset for published Scry2-4B / Scry2-0.8B.
-    preset_key = _match_builtin_v21_preset_key(
-        base_card_bias=base_card_bias,
-        has_set_head=has_set_head,
-        num_layers=num_layers,
-        hidden_size=hidden_size,
-        order_mode=order_mode,
-    )
-    if preset_key is not None and prof in BUILTIN_V21_CALIBRATION_PROFILES[preset_key]:
-        preset = BUILTIN_V21_CALIBRATION_PROFILES[preset_key][prof]
-        preset_bias = (
-            explicit_bias
-            if explicit_bias is not None
-            else (
-                _validate_card_bias(preset["set_card_bias"], max_size)
-                if has_set_head
-                else None
-            )
-        )
-        return ResolvedCalibrationProfile(
-            profile=prof,
-            source=str(preset["source"]),
-            set_temperature=float(preset["set_temperature"]) if has_set_head else None,
-            set_card_bias=preset_bias,
-            tau_sel=float(preset["tau_sel"]),
-            min_dynamic_k=int(preset["min_dynamic_k"]),
-            max_dynamic_k=int(preset["max_dynamic_k"]),
-            suff_temperature=float(preset["suff_temperature"]),
-            suff_bias=float(preset["suff_bias"]),
-            tau_stop=float(preset["tau_stop"]),
-        )
-
-    # Tier 3: legacy floor fallback (custom/truncated/synthetic models).
+    # Tier 2: scalar floor fallback (custom/truncated/synthetic models without calibration_profiles.json).
     eff_min_k = 1
     eff_max_k = 1 if prof == "single_hop" else def_max_k
     if explicit_bias is not None:
@@ -399,7 +266,6 @@ def resolve_calibration_overrides(
         base_card_bias=base_card_bias,
         calibration_profile=calibration_profile,
         set_card_bias=set_card_bias,
-        has_set_head=False,
         default_min_dynamic_k=default_min_dynamic_k,
         max_size=max_size,
     )
@@ -411,7 +277,7 @@ def resolve_calibration_overrides(
 
 @dataclass
 class ScryConfig:
-    """Unified inference configuration for Scry v2 and v2.1 checkpoints (0.8B / 4B / truncated)."""
+    """Unified inference configuration for Scry v2.1 checkpoints (0.8B / 4B / truncated / quantized)."""
 
     model_id: str = "Qwen/Qwen3.5-0.8B"
     order_mode: str = "cand_bi_fullattn"
@@ -449,16 +315,16 @@ class ScryConfig:
 
     @property
     def scry_version(self) -> str:
-        """Return `'v2'` (all supported checkpoints use Scry v2/v2.1 bidirectional architecture)."""
-        return "v2"
+        """Return `'v2.1'` (unified bidirectional + LinkSetHead + u_1_4 architecture)."""
+        return "v2.1"
 
     @classmethod
-    def v2(
+    def v21(
         cls,
         model_id: str = "Qwen/Qwen3.5-0.8B",
         **kwargs: Any,
     ) -> "ScryConfig":
-        """Create a canonical Scry v2 / v2.1 configuration (bidirectional FullAttn + Top-8 LinkSetHead)."""
+        """Create a canonical Scry v2.1 configuration (bidirectional FullAttn + Top-8 LinkSetHead)."""
         defaults: Dict[str, Any] = {
             "model_id": model_id,
             "order_mode": "cand_bi_fullattn",

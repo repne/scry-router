@@ -1,4 +1,4 @@
-"""Tests for model registry (v2 & v2.1 HF repos), config compatibility, and CLI."""
+"""Tests for model registry (Scry v2.1 HF repos), config compatibility, and CLI."""
 
 from __future__ import annotations
 
@@ -21,31 +21,17 @@ from scry_router import (
 from tests.conftest import make_sample_candidates, make_tiny_scry_model, write_test_bf16_checkpoint
 
 
-def test_registry_has_all_v2_and_v21_checkpoints() -> None:
+def test_registry_has_scry_v21_checkpoints_only() -> None:
     all_specs = list_models()
     repos = {s.repo_id for s in all_specs}
     assert repos == {
-        "repne/Scry2-0.8B",
-        "repne/Scry2-4B",
-        "repne/Scry2-4B-W4W8",
         "repne/Scry2.1-0.8B",
         "repne/Scry2.1-4B",
     }
 
-    # Removed v1 presets are not registered
-    assert get_model_spec("v1") is None
-    assert get_model_spec("v1-0.8b") is None
-    assert get_model_spec("v1-0.8b-w4w8") is None
-
-    assert get_model_spec("v2-0.8b").repo_id == "repne/Scry2-0.8B"
-    assert get_model_spec("v2-0.8b").default_calibration_profile == "default"
-    assert get_model_spec("v2-4b").repo_id == "repne/Scry2-4B"
-    assert get_model_spec("Scry2-4B").repo_id == "repne/Scry2-4B"
-    assert get_model_spec("v2-4b-w4w8").repo_id == "repne/Scry2-4B-W4W8"
-    assert get_model_spec("v2-4b-w4w8").quantization == "int4"
-    assert get_model_spec("Scry2-4B-W4W8").repo_id == "repne/Scry2-4B-W4W8"
-    assert get_model_spec("v2-w4w8").repo_id == "repne/Scry2-4B-W4W8"
-    assert get_model_spec("v2-4b-int4").repo_id == "repne/Scry2-4B-W4W8"
+    # Removed v1 & v2 presets are not registered
+    for old_alias in ("v1", "v1-0.8b", "v1-0.8b-w4w8", "v2", "v2-0.8b", "v2-4b", "v2-4b-w4w8"):
+        assert get_model_spec(old_alias) is None
 
     # Scry v2.1 presets, aliases, and default_calibration_profile == "mixed_1hop"
     spec_21_08 = get_model_spec("v2.1-0.8b")
@@ -60,20 +46,27 @@ def test_registry_has_all_v2_and_v21_checkpoints() -> None:
     assert spec_21_4b.size == "4B"
     assert spec_21_4b.quantization == "none"
     assert spec_21_4b.default_calibration_profile == "mixed_1hop"
-    for alias in ("v2.1", "scry2.1", "scry-v2.1", "scry2.1-0.8b", "scry-v2.1-0.8b", "repne/Scry2.1-0.8B"):
+    for alias in (
+        "0.8b",
+        "v2.1",
+        "scry2.1",
+        "scry-v2.1",
+        "scry2.1-0.8b",
+        "scry-v2.1-0.8b",
+        "repne/Scry2.1-0.8B",
+    ):
         assert get_model_spec(alias) == spec_21_08
-    for alias in ("scry2.1-4b", "scry-v2.1-4b", "Scry2.1-4B", "repne/Scry2.1-4B"):
+    for alias in (
+        "4b",
+        "scry2.1-4b",
+        "scry-v2.1-4b",
+        "Scry2.1-4B",
+        "repne/Scry2.1-4B",
+    ):
         assert get_model_spec(alias) == spec_21_4b
 
-    assert len(list_models(version="v2")) == 3
     assert len(list_models(version="v2.1")) == 2
-    assert set(MODEL_REGISTRY.keys()) == {
-        "v2-0.8b",
-        "v2-4b",
-        "v2-4b-w4w8",
-        "v2.1-0.8b",
-        "v2.1-4b",
-    }
+    assert set(MODEL_REGISTRY.keys()) == {"v2.1-0.8b", "v2.1-4b"}
 
 
 def test_resolve_checkpoint_downloads_via_hub_and_handles_final_subdir(
@@ -95,44 +88,35 @@ def test_resolve_checkpoint_downloads_via_hub_and_handles_final_subdir(
     import scry_router.registry as reg_mod
 
     monkeypatch.setattr(reg_mod, "snapshot_download", _fake_snapshot_download)
-    resolved_alias = resolve_checkpoint_path("v2-4b", token="hf_test_token")
-    assert resolved_alias == parent_dir / "final"
-    assert calls[-1]["repo_id"] == "repne/Scry2-4B"
-    assert calls[-1]["token"] == "hf_test_token"
-
-    resolved_w4w8 = resolve_checkpoint_path("v2-4b-w4w8", token="hf_test_token")
-    assert resolved_w4w8 == parent_dir / "final"
-    assert calls[-1]["repo_id"] == "repne/Scry2-4B-W4W8"
-    assert calls[-1]["token"] == "hf_test_token"
-
     resolved_21_4b = resolve_checkpoint_path("v2.1-4b", token="hf_test_token")
     assert resolved_21_4b == parent_dir / "final"
     assert calls[-1]["repo_id"] == "repne/Scry2.1-4B"
+    assert calls[-1]["token"] == "hf_test_token"
 
     resolved_21_08 = resolve_checkpoint_path("v2.1", token="hf_test_token")
     assert resolved_21_08 == parent_dir / "final"
     assert calls[-1]["repo_id"] == "repne/Scry2.1-0.8B"
 
-    resolved_repo = resolve_checkpoint_path("repne/Scry2-0.8B", revision="main")
+    resolved_repo = resolve_checkpoint_path("repne/Scry2.1-0.8B", revision="main")
     assert resolved_repo == parent_dir / "final"
-    assert calls[-1]["repo_id"] == "repne/Scry2-0.8B"
+    assert calls[-1]["repo_id"] == "repne/Scry2.1-0.8B"
     assert calls[-1]["revision"] == "main"
 
 
-def test_v2_config_json_compatibility_and_v1_rejected() -> None:
-    v2_raw = {
+def test_v21_config_json_compatibility_and_legacy_modes_rejected() -> None:
+    raw = {
         "model_id": "Qwen/Qwen3.5-4B",
         "order_mode": "cand_bi_fullattn",
         "use_set_head": True,
         "use_rank_emb": False,
         "selective_gdn_mlp_ckpt": True,
         "sentinel_ids": [248300, 248301, 248302, 248303],
-        "extra_meta": {"scry_version": "v2"},
+        "extra_meta": {"scry_version": "v2.1"},
     }
-    cfg_v2 = ScryConfig.from_dict(v2_raw)
-    assert cfg_v2.scry_version == "v2"
-    assert cfg_v2.use_set_head is True
-    assert cfg_v2.order_mode == "cand_bi_fullattn"
+    cfg = ScryConfig.from_dict(raw)
+    assert cfg.scry_version == "v2.1"
+    assert cfg.use_set_head is True
+    assert cfg.order_mode == "cand_bi_fullattn"
 
     with pytest.raises(ValueError, match="order_mode"):
         ScryConfig.from_dict({"order_mode": "query_prefix_repeat"})
@@ -142,26 +126,22 @@ def test_cli_models_and_info(tmp_path: Path, capsys) -> None:
     rc = cli.main(["models", "--json"])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert len(out) == 5
+    assert len(out) == 2
     assert {row["repo_id"] for row in out} == {
-        "repne/Scry2-0.8B",
-        "repne/Scry2-4B",
-        "repne/Scry2-4B-W4W8",
         "repne/Scry2.1-0.8B",
         "repne/Scry2.1-4B",
     }
     by_alias = {row["alias"]: row for row in out}
     assert by_alias["v2.1-4b"]["default_calibration_profile"] == "mixed_1hop"
     assert by_alias["v2.1-0.8b"]["default_calibration_profile"] == "mixed_1hop"
-    assert by_alias["v2-4b"]["default_calibration_profile"] == "default"
 
     model = make_tiny_scry_model(use_set_head=True, num_hidden_layers=12, seed=91)
-    ckpt_dir = write_test_bf16_checkpoint(model, tmp_path / "cli_v2_ckpt")
+    ckpt_dir = write_test_bf16_checkpoint(model, tmp_path / "cli_v21_ckpt")
 
     rc2 = cli.main(["info", str(ckpt_dir)])
     assert rc2 == 0
     info = json.loads(capsys.readouterr().out)
-    assert info["scry_version"] == "v2"
+    assert info["scry_version"] == "v2.1"
     assert info["num_layers"] == 12
     assert info["use_set_head"] is True
     assert info["quantization"] == "bf16"
@@ -173,7 +153,7 @@ def test_register_model_mixed_case_and_tilde_path_resolution(tmp_path: Path, mon
     spec = ModelSpec(
         alias="Custom-MixedCase",
         repo_id="org/custom-scry",
-        version="v2",
+        version="v2.1",
         size="0.8B",
         quantization="none",
     )

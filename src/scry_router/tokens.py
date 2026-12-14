@@ -1,4 +1,4 @@
-"""Sentinel token helpers and inference input packing for Scry v2 & v2.1."""
+"""Sentinel token helpers and inference input packing for Scry v2.1."""
 
 from __future__ import annotations
 

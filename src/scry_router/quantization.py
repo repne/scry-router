@@ -1,4 +1,4 @@
-"""Dependency-free Packed INT4 / Mixed W4W8 runtime loader for Scry v2 & v2.1 (`scry_int4_asym_v1`)."""
+"""Dependency-free Packed INT4 / Mixed W4W8 runtime loader for Scry v2.1 (`scry_int4_asym_v1`)."""
 
 from __future__ import annotations
 
@@ -343,7 +343,7 @@ def load_quantized_checkpoint(
     num_layers: Optional[int] = None,
     use_set_head: Optional[bool] = None,
 ) -> Any:
-    """Load a packed INT4 / Mixed W4W8 `ScryModel` (v2, v2.1, or layer-truncated) via zero-BF16 `meta` skeleton."""
+    """Load a packed INT4 / Mixed W4W8 `ScryModel` (including layer-truncated) via zero-BF16 `meta` skeleton."""
     from safetensors.torch import load_file
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 

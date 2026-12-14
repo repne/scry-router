@@ -1,4 +1,4 @@
-"""ScryModel: Unified zero-decode multi-hop prefill engine for Scry v2 & v2.1 (including truncated variants)."""
+"""ScryModel: Unified zero-decode 1–4 hop prefill engine for Scry v2.1 (including truncated & quantized variants)."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ from scry_router.tokens import ScryInputPacker, collate_packed_pools
 
 
 class ScryModel(nn.Module):
-    """Zero-decode multi-hop prefill engine wrapping Qwen3.5 hybrid backbones (v2, v2.1, and truncated)."""
+    """Zero-decode 1–4 hop prefill engine wrapping Qwen3.5 hybrid backbones (Scry v2.1)."""
 
     def __init__(
         self,
@@ -128,10 +128,6 @@ class ScryModel(nn.Module):
             calibration_profile=calibration_profile,
             set_card_bias=set_card_bias,
             checkpoint_profiles=self.calibration_profiles,
-            has_set_head=(self.set_head is not None),
-            num_layers=self.num_layers,
-            hidden_size=self.hidden_size,
-            order_mode=self.config.order_mode,
             default_min_dynamic_k=self.config.min_dynamic_k,
             default_max_dynamic_k=self.config.max_dynamic_k,
             max_size=self.set_head.max_size if self.set_head is not None else self.config.set_max_size,
@@ -148,7 +144,7 @@ class ScryModel(nn.Module):
 
     @property
     def version(self) -> str:
-        """Return `'v2'` (all supported checkpoints use Scry v2/v2.1 architecture)."""
+        """Return `'v2.1'`."""
         return self.config.scry_version
 
     @property
@@ -200,7 +196,7 @@ class ScryModel(nn.Module):
         num_layers: Optional[int] = None,
         use_set_head: Optional[bool] = None,
     ) -> "ScryModel":
-        """Load any Scry v2, v2.1, or layer-truncated checkpoint (local dir, preset alias, or HF repo ID)."""
+        """Load any Scry v2.1 or layer-truncated/quantized checkpoint (local dir, preset alias, or HF repo ID)."""
         ckpt_dir = resolve_checkpoint_path(
             path_or_model,
             revision=revision,
@@ -857,7 +853,7 @@ class ScryModel(nn.Module):
         num_layers: Optional[int] = None,
         use_set_head: Optional[bool] = None,
     ) -> "ScryModel":
-        """Load a saved Scry v2, v2.1, or layer-truncated checkpoint (BF16 or packed W4/W8) from disk."""
+        """Load a saved Scry v2.1 or layer-truncated checkpoint (BF16 or packed W4/W8) from disk."""
         from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
         from scry_router.quantization import (

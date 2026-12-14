@@ -12,7 +12,6 @@ import pytest
 import torch
 
 from scry_router import (
-    BUILTIN_V21_CALIBRATION_PROFILES,
     BM25Index,
     MultiHopRetriever,
     RouteResult,
@@ -137,14 +136,15 @@ def test_oof_head2_platt_clopper_pearson_satisfies_constraint_and_fallback() -> 
     assert fb["oof_suff0_clopper_pearson_lcb"] == pytest.approx(0.10 ** (1.0 / 5.0), abs=1e-11)
 
 
-def test_three_tier_profile_resolution_and_override_composition() -> None:
-    base_v2_bias = [-6.0, 0.0, 0.759963, 6.0]
+def test_profile_resolution_and_override_composition() -> None:
+    base_bias = [-6.0, 0.0, 0.759963, 6.0]
 
-    # Tier 0: "default" always returns None overrides even when checkpoint_profiles & built-in match
+    # Tier 0: "default" always returns None overrides even when checkpoint_profiles is present
     cp_mock = {
         "schema_version": CALIBRATION_PROFILES_SCHEMA_VERSION,
         "mixed_1hop": {
             "source": "custom_disk_fit",
+            "set_decode_utility": "u_1_4",
             "t_set": 3.1,
             "set_card_bias": [4.5, 0.0, 0.5, 4.0],
             "tau_f1_1_4": 0.33,
@@ -156,6 +156,7 @@ def test_three_tier_profile_resolution_and_override_composition() -> None:
         },
         "single_hop": {
             "source": "custom_disk_1h",
+            "set_decode_utility": "u_1_4",
             "t_set": 3.1,
             "set_card_bias": [15.0, 0.0, 0.4, 4.2],
             "suff_temperature": 5.0,
@@ -166,34 +167,30 @@ def test_three_tier_profile_resolution_and_override_composition() -> None:
         },
     }
     def_cal = resolve_calibration_profile(
-        base_v2_bias,
+        base_bias,
         calibration_profile="default",
         checkpoint_profiles=cp_mock,
-        has_set_head=True,
-        num_layers=32,
-        hidden_size=2560,
     )
     assert def_cal.source == "checkpoint_default"
     assert def_cal.set_card_bias is None
     assert def_cal.set_temperature is None
+    assert def_cal.set_decode_utility == "bayes_f1"
     assert def_cal.tau_sel is None
     assert def_cal.suff_temperature is None
     assert def_cal.suff_bias is None
     assert def_cal.tau_stop is None
     assert def_cal.min_dynamic_k == 2 and def_cal.max_dynamic_k == 4
 
-    # Tier 1: on-disk calibration_profiles.json beats Tier 2 built-in preset
+    # Tier 1: on-disk calibration_profiles.json
     t1 = resolve_calibration_profile(
-        base_v2_bias,
+        base_bias,
         calibration_profile="mixed_1hop",
         checkpoint_profiles=cp_mock,
-        has_set_head=True,
-        num_layers=32,
-        hidden_size=2560,
     )
     assert t1.source == "checkpoint_profiles:custom_disk_fit"
     assert t1.set_temperature == pytest.approx(3.1)
     assert t1.set_card_bias == pytest.approx((4.5, 0.0, 0.5, 4.0))
+    assert t1.set_decode_utility == "u_1_4"
     assert t1.tau_sel == pytest.approx(0.33)
     assert t1.suff_temperature == pytest.approx(5.0)
     assert t1.suff_bias == pytest.approx(0.25)
@@ -201,90 +198,36 @@ def test_three_tier_profile_resolution_and_override_composition() -> None:
 
     # Explicit set_card_bias overrides ONLY set_card_bias while preserving rest of Tier 1 profile
     t1_ov = resolve_calibration_profile(
-        base_v2_bias,
+        base_bias,
         calibration_profile="mixed_1hop",
         set_card_bias=[1.0, 0.0, 0.5, 2.0],
         checkpoint_profiles=cp_mock,
-        has_set_head=True,
-        num_layers=32,
-        hidden_size=2560,
     )
     assert t1_ov.set_card_bias == pytest.approx((1.0, 0.0, 0.5, 2.0))
     assert t1_ov.set_temperature == pytest.approx(3.1)
+    assert t1_ov.set_decode_utility == "u_1_4"
     assert t1_ov.tau_stop == pytest.approx(0.77)
 
-    # Tier 2: built-in validated Seed-42 preset for published Scry2-4B & Scry2-0.8B
-    t2_4b = resolve_calibration_profile(
-        base_v2_bias,
+    # Tier 2: scalar floor fallback when no calibration_profiles.json is present
+    t2_mix = resolve_calibration_profile(
+        base_bias,
         calibration_profile="mixed_1hop",
         checkpoint_profiles=None,
-        has_set_head=True,
-        num_layers=32,
-        hidden_size=2560,
     )
-    exp_4b = BUILTIN_V21_CALIBRATION_PROFILES["scry_v2_4b"]["mixed_1hop"]
-    assert t2_4b.source == exp_4b["source"]
-    assert t2_4b.set_temperature == pytest.approx(exp_4b["set_temperature"])
-    assert t2_4b.set_card_bias == pytest.approx(exp_4b["set_card_bias"])
-    assert t2_4b.tau_sel == pytest.approx(exp_4b["tau_sel"])
-    assert t2_4b.suff_temperature == pytest.approx(exp_4b["suff_temperature"])
-    assert t2_4b.suff_bias == pytest.approx(exp_4b["suff_bias"])
-    assert t2_4b.tau_stop == pytest.approx(exp_4b["tau_stop"])
-
-    t2_08b_1h = resolve_calibration_profile(
-        [-6.0, 0.0, -0.256567, 3.425555],
-        calibration_profile="single_hop",
-        checkpoint_profiles=None,
-        has_set_head=True,
-        num_layers=24,
-        hidden_size=1024,
-    )
-    exp_08b_1h = BUILTIN_V21_CALIBRATION_PROFILES["scry_v2_08b"]["single_hop"]
-    assert t2_08b_1h.source == exp_08b_1h["source"]
-    assert t2_08b_1h.max_dynamic_k == 1
-    assert t2_08b_1h.tau_stop == pytest.approx(exp_08b_1h["tau_stop"])
-
-    # Tier 3: truncated 24L 4B or already-recalibrated base_card_bias[0] != -6.0 falls back cleanly
-    t3_trunc = resolve_calibration_profile(
-        base_v2_bias,
-        calibration_profile="mixed_1hop",
-        checkpoint_profiles=None,
-        has_set_head=True,
-        num_layers=24,
-        hidden_size=2560,
-    )
-    assert t3_trunc.source == "legacy_floor_fallback"
-    assert t3_trunc.set_card_bias == pytest.approx(
+    assert t2_mix.source == "legacy_floor_fallback"
+    assert t2_mix.set_card_bias == pytest.approx(
         (MIXED_1HOP_SINGLETON_BIAS_FLOOR, 0.0, 0.759963, 6.0)
     )
-    assert t3_trunc.set_temperature is None and t3_trunc.tau_stop is None
+    assert t2_mix.set_temperature is None and t2_mix.tau_stop is None
 
-    t3_1h = resolve_calibration_profile(
-        base_v2_bias,
+    t2_1h = resolve_calibration_profile(
+        base_bias,
         calibration_profile="single_hop",
         checkpoint_profiles=None,
-        has_set_head=True,
-        num_layers=12,
-        hidden_size=32,
     )
-    assert t3_1h.source == "legacy_floor_fallback"
-    assert t3_1h.set_card_bias == pytest.approx((SINGLE_HOP_SINGLETON_BIAS_FLOOR, 0.0, 0.759963, 6.0))
-    assert t3_1h.min_dynamic_k == 1 and t3_1h.max_dynamic_k == 1
-
-    # Tier 2 also applies Head 1A + Head 2 preset for head-chopped v2 (use_set_head=False, cand_bi_fullattn)
-    t2_chop = resolve_calibration_profile(
-        [0.0, 0.0, 0.0, 0.0],
-        calibration_profile="mixed_1hop",
-        checkpoint_profiles=None,
-        has_set_head=False,
-        num_layers=32,
-        hidden_size=2560,
-        order_mode="cand_bi_fullattn",
-    )
-    assert t2_chop.source == exp_4b["source"]
-    assert t2_chop.set_temperature is None and t2_chop.set_card_bias is None
-    assert t2_chop.tau_sel == pytest.approx(exp_4b["tau_sel"])
-    assert t2_chop.tau_stop == pytest.approx(exp_4b["tau_stop"])
+    assert t2_1h.source == "legacy_floor_fallback"
+    assert t2_1h.set_card_bias == pytest.approx((SINGLE_HOP_SINGLETON_BIAS_FLOOR, 0.0, 0.759963, 6.0))
+    assert t2_1h.min_dynamic_k == 1 and t2_1h.max_dynamic_k == 1
 
     # Tier 1 null-key fallback & scalar / dynamic_k validation guardrails
     cp_null_fallback = {
@@ -296,7 +239,7 @@ def test_three_tier_profile_resolution_and_override_composition() -> None:
         }
     }
     t1_nf = resolve_calibration_profile(
-        base_v2_bias,
+        base_bias,
         calibration_profile="mixed_1hop",
         checkpoint_profiles=cp_null_fallback,
     )
@@ -305,19 +248,19 @@ def test_three_tier_profile_resolution_and_override_composition() -> None:
 
     with pytest.raises(ValueError, match="set_temperature"):
         resolve_calibration_profile(
-            base_v2_bias,
+            base_bias,
             calibration_profile="mixed_1hop",
             checkpoint_profiles={"mixed_1hop": {"set_temperature": float("nan")}},
         )
     with pytest.raises(ValueError, match="suff_temperature"):
         resolve_calibration_profile(
-            base_v2_bias,
+            base_bias,
             calibration_profile="mixed_1hop",
             checkpoint_profiles={"mixed_1hop": {"suff_temperature": 0.0}},
         )
     with pytest.raises(ValueError, match="dynamic_k"):
         resolve_calibration_profile(
-            base_v2_bias,
+            base_bias,
             calibration_profile="mixed_1hop",
             checkpoint_profiles={"mixed_1hop": {"min_dynamic_k": 3, "max_dynamic_k": 2}},
         )
@@ -910,15 +853,15 @@ def test_v21_calibration_profiles_u14_wiring_and_default_profile_semantics(
     assert out_def.scores == out_plain.scores
     assert out_def.p_sufficient == out_plain.p_sufficient
 
-    # 3. Legacy v2 preset ("v2-4b") still defaults to calibration_profile="default" / "bayes_f1"
-    r_v2 = ScryRouter.from_pretrained(
-        "v2-4b",
+    # 3. Local directory without preset defaults to calibration_profile="default" / "bayes_f1"
+    r_local = ScryRouter.from_pretrained(
+        ckpt_dir,
         device="cpu",
         tokenizer=model.tokenizer,
         local_files_only=True,
     )
-    assert r_v2.calibration_profile == "default"
-    assert r_v2.set_decode_utility == "bayes_f1"
+    assert r_local.calibration_profile == "default"
+    assert r_local.set_decode_utility == "bayes_f1"
 
     # 4. Invalid set_decode_utility in calibration_profiles.json raises ValueError
     with pytest.raises(ValueError, match="set_decode_utility"):

@@ -1,4 +1,4 @@
-"""Tests for packed W4/W8 runtime loader (v2, v2.1, and layer-truncated) & zero external repo imports."""
+"""Tests for packed W4/W8 runtime loader (Scry v2.1 and layer-truncated) & zero external repo imports."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def test_load_packed_w4w8_checkpoint_and_layer_truncation(use_set_head: bool, tm
         tokenizer=model.tokenizer,
         local_files_only=True,
     )
-    assert loaded.version == "v2"
+    assert loaded.version == "v2.1"
     assert loaded.quantization == "int4"
     assert loaded.num_layers == 12
     assert loaded.model.backbone.embed_tokens.qweight.dtype == torch.uint8
@@ -82,7 +82,7 @@ def test_load_packed_w4w8_checkpoint_and_layer_truncation(use_set_head: bool, tm
         tokenizer=model.tokenizer,
         local_files_only=True,
     )
-    assert direct_model.version == "v2"
+    assert direct_model.version == "v2.1"
     direct_pred = direct_model.predict_pool(q, cands)
     torch.testing.assert_close(
         torch.tensor(direct_pred["scores"]), torch.tensor(res.scores), atol=1e-5, rtol=1e-5

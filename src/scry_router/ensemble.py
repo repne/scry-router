@@ -1,4 +1,4 @@
-"""Multi-permutation symmetric ensemble wrapper for Scry v2 & v2.1."""
+"""Multi-permutation symmetric ensemble wrapper for Scry v2.1."""
 
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ def generate_deterministic_permutations(k: int, k_ens: int, seed: int = 42) -> L
 
 
 class ScryEnsemble:
-    """Multi-permutation ensemble wrapper around any `ScryModel` or `ScryRouter` (v2 / v2.1)."""
+    """Multi-permutation ensemble wrapper around any `ScryModel` or `ScryRouter`."""
 
     def __init__(
         self,
@@ -105,7 +105,7 @@ class ScryEnsemble:
 
     @property
     def version(self) -> str:
-        return str(getattr(self.model, "version", "v2"))
+        return str(getattr(self.model, "version", "v2.1"))
 
     @property
     def config(self) -> Any:
@@ -186,8 +186,6 @@ class ScryEnsemble:
                 base_card_bias=list(getattr(self.model, "set_card_bias", [0.0, 0.0, 0.0, 0.0])),
                 calibration_profile=eff_cal_profile,
                 set_card_bias=eff_card_bias,
-                has_set_head=(self.set_head is not None),
-                order_mode=getattr(getattr(self.model, "config", None), "order_mode", None),
                 default_min_dynamic_k=self.model.config.min_dynamic_k,
                 default_max_dynamic_k=self.model.config.max_dynamic_k,
                 max_size=int(self._tables.max_size),

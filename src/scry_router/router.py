@@ -1,4 +1,4 @@
-"""Production `ScryRouter` SDK supporting Scry v2, Scry v2.1, and layer-truncated checkpoints."""
+"""Production `ScryRouter` SDK for Scry v2.1 (BF16, packed W4/W8, and layer-truncated checkpoints)."""
 
 from __future__ import annotations
 
@@ -176,7 +176,7 @@ def _resolve_selected_indices(
 
     if not has_set_head or "set_selected_f1" not in raw:
         raise ValueError(
-            f"selection_policy={eff_policy!r} requires a Scry v2/v2.1 checkpoint with LinkSetHead "
+            f"selection_policy={eff_policy!r} requires a Scry v2.1 checkpoint with LinkSetHead "
             "(use 'auto', 'head1a_dynamic', or 'top_k' for head-chopped use_set_head=False checkpoints)."
         )
 
@@ -198,14 +198,13 @@ def _resolve_selected_indices(
 
 
 class ScryRouter:
-    """Production zero-decode prefill router supporting Scry v2, Scry v2.1, and layer-truncated models.
+    """Production zero-decode prefill router for Scry v2.1 (BF16, packed W4/W8, & truncated models).
 
     Quickstart:
         >>> from scry_router import ScryRouter
-        >>> router = ScryRouter.from_pretrained("v2.1-4b", device="cuda")      # Unified 1–4h (mixed_1hop + u_1_4)
-        >>> router = ScryRouter.from_pretrained("v2-4b-w4w8", device="cuda")   # ~2.48 GiB VRAM
-        >>> router = ScryRouter.from_pretrained("v2-4b", device="cuda")        # ~7.85 GiB BF16
-        >>> router = ScryRouter.from_pretrained("v2-4b", num_layers=24, device="cuda")  # truncated 24L
+        >>> router = ScryRouter.from_pretrained("v2.1-4b", device="cuda")      # 4B Unified 1–4h (mixed_1hop + u_1_4)
+        >>> router = ScryRouter.from_pretrained("v2.1-0.8b", device="cuda")    # 0.8B Unified 1–4h (mixed_1hop + u_1_4)
+        >>> router = ScryRouter.from_pretrained("v2.1-4b", num_layers=24, device="cuda")  # truncated 24L
         >>> out = router.route(question="...", candidates=passages)
     """
 
@@ -256,7 +255,7 @@ class ScryRouter:
 
     @staticmethod
     def available_models(version: Optional[str] = None) -> List[ModelSpec]:
-        """List registered Scry v2 and v2.1 HuggingFace Hub model presets."""
+        """List registered Scry v2.1 HuggingFace Hub model presets."""
         return list_models(version=version)
 
     @staticmethod
@@ -269,7 +268,7 @@ class ScryRouter:
         token: Optional[str | bool] = None,
         local_files_only: Optional[bool] = None,
     ) -> Path:
-        """Download a Scry v2 or v2.1 checkpoint by preset alias or HuggingFace repo ID."""
+        """Download a Scry v2.1 checkpoint by preset alias or HuggingFace repo ID."""
         return download_model(
             model_or_repo,
             revision=revision,
@@ -318,17 +317,17 @@ class ScryRouter:
         num_layers: Optional[int] = None,
         use_set_head: Optional[bool] = None,
     ) -> "ScryRouter":
-        """Load a Scry v2, v2.1, or layer-truncated router from a directory, preset alias, or HF repo ID.
+        """Load a Scry v2.1, quantized, or layer-truncated router from a directory, preset alias, or HF repo ID.
 
         Args:
-            path_or_model: Preset alias (`"v2.1-4b"`, `"v2.1-0.8b"`, `"v2-4b-w4w8"`, `"v2-4b"`,
-                `"v2-0.8b"`), HF repo ID, or local directory.
+            path_or_model: Preset alias (`"v2.1-4b"`, `"v2.1-0.8b"`, `"4b"`, `"0.8b"`),
+                HF repo ID, or local directory (BF16 or packed W4/W8).
             calibration_profile: Runtime multi-head calibration profile (`"default"`,
                 `"mixed_1hop"`, or `"single_hop"`). When `None`, uses the registered preset's
                 `default_calibration_profile` (`"mixed_1hop"` for `v2.1-*` presets; `"default"`
-                for v2 presets and local directories). Under `"mixed_1hop"` / `"single_hop"`,
-                resolves overrides across Heads 1A, 1B (including `set_decode_utility`), and 2 in
-                strict 3-tier priority without mutating checkpoint weights.
+                for local directories). Under `"mixed_1hop"` / `"single_hop"`, resolves overrides
+                across Heads 1A, 1B (including `set_decode_utility`), and 2 from the checkpoint's
+                `calibration_profiles.json` without mutating checkpoint weights.
             set_card_bias: Optional explicit 4-float override for Head-1B `set_card_bias`.
             num_layers: Optional top-layer truncation (e.g. `24` or `28` on a 32-layer 4B checkpoint)
                 to drop upper transformer layers before moving weights to GPU.
@@ -404,7 +403,7 @@ class ScryRouter:
         if eff_quant == "int4":
             raise ValueError(
                 f"{cdir} is a BF16 checkpoint (no packed W4/W8 weights found); "
-                "load a published W4/W8 checkpoint (e.g. 'v2-4b-w4w8') or pass quantization='auto'."
+                "load a packed W4/W8 checkpoint or pass quantization='auto'."
             )
 
         model = ScryModel.from_checkpoint(
