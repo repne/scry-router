@@ -748,3 +748,182 @@ def test_multihop_search_batch_active_slot_compaction_and_single_parity() -> Non
         assert br.selected_doc_ids == sr.selected_doc_ids
         assert br.rounds_executed == sr.rounds_executed
         assert br.best_round_idx == sr.best_round_idx
+
+
+def test_u14_composite_utility_exact_parity_and_singleton_dehedging() -> None:
+    from scry_router.set_head import SubsetTables, decode_from_log_probs
+
+    tables = SubsetTables(m=8, max_size=4)
+    n_sub = tables.n_subsets
+    expected_u14 = 0.25 * torch.eye(n_sub, dtype=torch.float32) + 0.75 * tables.f1_matrix
+    torch.testing.assert_close(tables.u14_matrix, expected_u14, atol=1e-7, rtol=1e-7)
+
+    # Constructed posterior: P({0}) = 0.52, P({1}) = 0.24, P({0, 1}) = 0.24.
+    # - Under bayes_f1: E[F1({0})] = 0.6800 vs E[F1({0,1})] = 0.7467 => hedges to {0, 1} (|S|=2).
+    # - Under u_1_4:    E[U({0})]  = 0.6400 vs E[U({0,1})]  = 0.6200 => emits {0} (|S|=1).
+    sub_to_idx = {s: i for i, s in enumerate(tables.subsets)}
+    probs = torch.full((n_sub,), 1e-12, dtype=torch.float32)
+    probs[sub_to_idx[(0,)]] = 0.52
+    probs[sub_to_idx[(1,)]] = 0.24
+    probs[sub_to_idx[(0, 1)]] = 0.24
+    probs = probs / probs.sum()
+    log_probs = torch.log(probs)
+
+    pi = torch.tensor([10, 20, 30, 40, 50, 60, 70, 80], dtype=torch.long)
+    slot_valid = torch.ones((8,), dtype=torch.bool)
+    subset_valid = torch.ones((n_sub,), dtype=torch.bool)
+
+    dec_f1 = decode_from_log_probs(
+        log_probs, subset_valid, pi, slot_valid, tables, utility="bayes_f1"
+    )
+    dec_u14 = decode_from_log_probs(
+        log_probs, subset_valid, pi, slot_valid, tables, utility="u_1_4"
+    )
+
+    assert dec_f1["set_decode_utility"] == "bayes_f1"
+    assert dec_u14["set_decode_utility"] == "u_1_4"
+    assert dec_f1["set_selected_f1"] == [10, 20]
+    assert dec_u14["set_selected_f1"] == [10]
+
+    # Head 1B f2, map, and fixed_k remain exact and unchanged across utilities
+    assert dec_u14["set_selected_f2"] == dec_f1["set_selected_f2"]
+    assert dec_u14["set_selected_map"] == dec_f1["set_selected_map"]
+    assert dec_u14["set_selected_by_k"] == dec_f1["set_selected_by_k"]
+
+    with pytest.raises(ValueError, match="set_decode_utility"):
+        decode_from_log_probs(log_probs, subset_valid, pi, slot_valid, tables, utility="invalid")
+
+
+def test_v21_calibration_profiles_u14_wiring_and_default_profile_semantics(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    model = make_tiny_scry_model(version="v2", num_hidden_layers=8, seed=121)
+    ckpt_dir = write_test_bf16_checkpoint(model, tmp_path / "ckpt_v21")
+
+    # Inline v2.1 calibration_profiles.json matching schema_version="scry_v21_calibration_profiles_v1"
+    cp_v21 = {
+        "schema_version": CALIBRATION_PROFILES_SCHEMA_VERSION,
+        "default": {
+            "source": "frozen_v2_musique_dev_tune",
+            "set_decode_utility": "bayes_f1",
+            "t_set": 2.566541,
+            "set_temperature": 2.566541,
+            "set_card_bias": [-6.0, 0.0, 0.759963, 6.0],
+            "tau_sel": 0.002,
+            "tau_stop": 0.454082,
+            "min_dynamic_k": 2,
+            "max_dynamic_k": 4,
+        },
+        "mixed_1hop": {
+            "source": "v21_cal_fit_val_80_20",
+            "set_decode_utility": "u_1_4",
+            "t_set": 4.754761649581643,
+            "set_temperature": 4.754761649581643,
+            "set_card_bias": [-2.117642566752022, 0.0, 3.198024791583621, 16.95483398393277],
+            "tau_f1_1_4": 0.085,
+            "suff_temperature": 2.1747772766251865,
+            "suff_bias": -0.3410516695084976,
+            "tau_stop": 0.7557871060903693,
+            "min_dynamic_k": 1,
+            "max_dynamic_k": 4,
+        },
+        "single_hop": {
+            "source": "v21_cal_fit_val_single_hop_prior",
+            "set_decode_utility": "u_1_4",
+            "t_set": 4.754761649581643,
+            "set_temperature": 4.754761649581643,
+            "set_card_bias": [20.50004050264976, 0.0, 1.9559095702492755, 15.287104211855326],
+            "suff_temperature": 2.1747772766251865,
+            "suff_bias": -0.3410516695084976,
+            "tau_stop": 0.7557871060903693,
+            "min_dynamic_k": 1,
+            "max_dynamic_k": 1,
+        },
+    }
+    (ckpt_dir / "calibration_profiles.json").write_text(
+        json.dumps(cp_v21, indent=2), encoding="utf-8"
+    )
+
+    # CLI info surfaces per-profile set_decode_utility
+    rc = cli.main(["info", str(ckpt_dir)])
+    assert rc == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["calibration_profile_utilities"] == {
+        "default": "bayes_f1",
+        "mixed_1hop": "u_1_4",
+        "single_hop": "u_1_4",
+    }
+
+    # Mock snapshot_download so ScryRouter.from_pretrained("v2.1-4b") loads ckpt_dir on CPU
+    import scry_router.registry as reg_mod
+
+    monkeypatch.setattr(reg_mod, "snapshot_download", lambda **kwargs: str(ckpt_dir))
+
+    # 1. Preset "v2.1-4b" with calibration_profile=None auto-activates "mixed_1hop" + "u_1_4"
+    r_v21 = ScryRouter.from_pretrained(
+        "v2.1-4b",
+        device="cpu",
+        tokenizer=model.tokenizer,
+        local_files_only=True,
+    )
+    assert r_v21.calibration_profile == "mixed_1hop"
+    assert r_v21.set_decode_utility == "u_1_4"
+
+    cands = make_sample_candidates(6)
+    q = "Where was Christopher Nolan born?"
+    out_v21 = r_v21.route(q, cands)
+    assert out_v21.extras["set_decode_utility"] == "u_1_4"
+    assert out_v21["set_decode_utility"] == "u_1_4"
+
+    out_v21_batch = r_v21.route_batch([q], [cands])[0]
+    assert out_v21_batch.extras["set_decode_utility"] == "u_1_4"
+    assert out_v21_batch.selected_indices == out_v21.selected_indices
+
+    ens_v21 = ScryEnsemble(r_v21, k_ens=2, seed=42)
+    assert ens_v21.set_decode_utility == "u_1_4"
+    ens_out = ens_v21.predict_pool(q, cands)
+    assert ens_out["set_decode_utility"] == "u_1_4"
+
+    # 2. Explicit calibration_profile="default" or "single_hop" always wins over preset default
+    r_v21_def = ScryRouter.from_pretrained(
+        "v2.1-4b",
+        calibration_profile="default",
+        device="cpu",
+        tokenizer=model.tokenizer,
+        local_files_only=True,
+    )
+    assert r_v21_def.calibration_profile == "default"
+    assert r_v21_def.set_decode_utility == "bayes_f1"
+    out_def = r_v21_def.route(q, cands)
+    assert out_def["set_decode_utility"] == "bayes_f1"
+
+    # Bit-identical parity between "default" on checkpoint with calibration_profiles.json vs without
+    ckpt_plain = write_test_bf16_checkpoint(model, tmp_path / "ckpt_v2_plain")
+    r_plain = ScryRouter.from_pretrained(
+        ckpt_plain,
+        device="cpu",
+        tokenizer=model.tokenizer,
+        local_files_only=True,
+    )
+    out_plain = r_plain.route(q, cands)
+    assert out_def.selected_indices == out_plain.selected_indices
+    assert out_def.scores == out_plain.scores
+    assert out_def.p_sufficient == out_plain.p_sufficient
+
+    # 3. Legacy v2 preset ("v2-4b") still defaults to calibration_profile="default" / "bayes_f1"
+    r_v2 = ScryRouter.from_pretrained(
+        "v2-4b",
+        device="cpu",
+        tokenizer=model.tokenizer,
+        local_files_only=True,
+    )
+    assert r_v2.calibration_profile == "default"
+    assert r_v2.set_decode_utility == "bayes_f1"
+
+    # 4. Invalid set_decode_utility in calibration_profiles.json raises ValueError
+    with pytest.raises(ValueError, match="set_decode_utility"):
+        resolve_calibration_profile(
+            [-6.0, 0.0, 0.0, 0.0],
+            calibration_profile="mixed_1hop",
+            checkpoint_profiles={"mixed_1hop": {"set_decode_utility": "bad_util"}},
+        )

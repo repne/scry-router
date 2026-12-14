@@ -28,11 +28,15 @@ def test_registry_has_all_v1_and_v2_checkpoints() -> None:
         "repne/Scry2-0.8B",
         "repne/Scry2-4B",
         "repne/Scry2-4B-W4W8",
+        "repne/Scry2.1-0.8B",
+        "repne/Scry2.1-4B",
     }
 
     assert get_model_spec("v1-0.8b").repo_id == "repne/scry-0.8b-omni"
+    assert get_model_spec("v1-0.8b").default_calibration_profile == "default"
     assert get_model_spec("v1-0.8b-w4w8").repo_id == "repne/scry-0.8b-omni-w4w8"
     assert get_model_spec("v2-0.8b").repo_id == "repne/Scry2-0.8B"
+    assert get_model_spec("v2-0.8b").default_calibration_profile == "default"
     assert get_model_spec("v2-4b").repo_id == "repne/Scry2-4B"
     assert get_model_spec("Scry2-4B").repo_id == "repne/Scry2-4B"
     assert get_model_spec("v2-4b-w4w8").repo_id == "repne/Scry2-4B-W4W8"
@@ -40,14 +44,35 @@ def test_registry_has_all_v1_and_v2_checkpoints() -> None:
     assert get_model_spec("Scry2-4B-W4W8").repo_id == "repne/Scry2-4B-W4W8"
     assert get_model_spec("v2-w4w8").repo_id == "repne/Scry2-4B-W4W8"
     assert get_model_spec("v2-4b-int4").repo_id == "repne/Scry2-4B-W4W8"
+
+    # Scry v2.1 presets, aliases, and default_calibration_profile == "mixed_1hop"
+    spec_21_08 = get_model_spec("v2.1-0.8b")
+    spec_21_4b = get_model_spec("v2.1-4b")
+    assert spec_21_08.repo_id == "repne/Scry2.1-0.8B"
+    assert spec_21_08.version == "v2"
+    assert spec_21_08.size == "0.8B"
+    assert spec_21_08.quantization == "none"
+    assert spec_21_08.default_calibration_profile == "mixed_1hop"
+    assert spec_21_4b.repo_id == "repne/Scry2.1-4B"
+    assert spec_21_4b.version == "v2"
+    assert spec_21_4b.size == "4B"
+    assert spec_21_4b.quantization == "none"
+    assert spec_21_4b.default_calibration_profile == "mixed_1hop"
+    for alias in ("v2.1", "scry2.1", "scry-v2.1", "scry2.1-0.8b", "scry-v2.1-0.8b", "repne/Scry2.1-0.8B"):
+        assert get_model_spec(alias) == spec_21_08
+    for alias in ("scry2.1-4b", "scry-v2.1-4b", "Scry2.1-4B", "repne/Scry2.1-4B"):
+        assert get_model_spec(alias) == spec_21_4b
+
     assert len(list_models(version="v1")) == 2
-    assert len(list_models(version="v2")) == 3
+    assert len(list_models(version="v2")) == 5
     assert set(MODEL_REGISTRY.keys()) == {
         "v1-0.8b",
         "v1-0.8b-w4w8",
         "v2-0.8b",
         "v2-4b",
         "v2-4b-w4w8",
+        "v2.1-0.8b",
+        "v2.1-4b",
     }
 
 
@@ -79,6 +104,14 @@ def test_resolve_checkpoint_downloads_via_hub_and_handles_final_subdir(
     assert resolved_w4w8 == parent_dir / "final"
     assert calls[-1]["repo_id"] == "repne/Scry2-4B-W4W8"
     assert calls[-1]["token"] == "hf_test_token"
+
+    resolved_21_4b = resolve_checkpoint_path("v2.1-4b", token="hf_test_token")
+    assert resolved_21_4b == parent_dir / "final"
+    assert calls[-1]["repo_id"] == "repne/Scry2.1-4B"
+
+    resolved_21_08 = resolve_checkpoint_path("v2.1", token="hf_test_token")
+    assert resolved_21_08 == parent_dir / "final"
+    assert calls[-1]["repo_id"] == "repne/Scry2.1-0.8B"
 
     resolved_repo = resolve_checkpoint_path("repne/Scry2-0.8B", revision="main")
     assert resolved_repo == parent_dir / "final"
@@ -120,14 +153,20 @@ def test_cli_models_and_info(tmp_path: Path, capsys) -> None:
     rc = cli.main(["models", "--json"])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert len(out) == 5
+    assert len(out) == 7
     assert {row["repo_id"] for row in out} == {
         "repne/scry-0.8b-omni",
         "repne/scry-0.8b-omni-w4w8",
         "repne/Scry2-0.8B",
         "repne/Scry2-4B",
         "repne/Scry2-4B-W4W8",
+        "repne/Scry2.1-0.8B",
+        "repne/Scry2.1-4B",
     }
+    by_alias = {row["alias"]: row for row in out}
+    assert by_alias["v2.1-4b"]["default_calibration_profile"] == "mixed_1hop"
+    assert by_alias["v2.1-0.8b"]["default_calibration_profile"] == "mixed_1hop"
+    assert by_alias["v2-4b"]["default_calibration_profile"] == "default"
 
     model = make_tiny_scry_model(version="v2", num_hidden_layers=12, seed=91)
     ckpt_dir = write_test_bf16_checkpoint(model, tmp_path / "cli_v2_ckpt")

@@ -36,6 +36,7 @@ def _cmd_models(args: argparse.Namespace) -> int:
                         "size": s.size,
                         "quantization": s.quantization,
                         "revision": s.revision,
+                        "default_calibration_profile": s.default_calibration_profile,
                         "description": s.description,
                     }
                     for s in specs
@@ -90,9 +91,14 @@ def _cmd_info(args: argparse.Namespace) -> int:
     if info["has_calibration_profiles"]:
         cp = json.loads((cdir / "calibration_profiles.json").read_text(encoding="utf-8"))
         if isinstance(cp, dict):
-            info["calibration_profiles"] = [
+            avail_profiles = [
                 k for k in VALID_CALIBRATION_PROFILES if isinstance(cp.get(k), dict)
             ]
+            info["calibration_profiles"] = avail_profiles
+            info["calibration_profile_utilities"] = {
+                k: str(cp[k].get("set_decode_utility") or "bayes_f1")
+                for k in avail_profiles
+            }
             if "schema_version" in cp:
                 info["calibration_profiles_schema"] = cp["schema_version"]
     bb_cfg_path = (
@@ -214,8 +220,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_route.add_argument(
         "--calibration-profile",
         choices=VALID_CALIBRATION_PROFILES,
-        default="default",
-        help="Runtime cardinality workaround ('default', 'mixed_1hop', or 'single_hop').",
+        default=None,
+        help="Runtime multi-head calibration profile ('default', 'mixed_1hop', or 'single_hop'; defaults to preset's default_calibration_profile).",
     )
     p_route.add_argument(
         "--set-card-bias",

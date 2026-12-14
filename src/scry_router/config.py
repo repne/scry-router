@@ -53,6 +53,10 @@ VALID_CALIBRATION_PROFILES: Tuple[str, ...] = (
     "mixed_1hop",
     "single_hop",
 )
+VALID_SET_DECODE_UTILITIES: Tuple[str, ...] = (
+    "bayes_f1",
+    "u_1_4",
+)
 
 # Legacy fallback floors for Head-1B `set_card_bias[0]` (|S|=1) when neither
 # checkpoint-local `calibration_profiles.json` nor a built-in validated v2.1 preset applies.
@@ -151,12 +155,24 @@ class ResolvedCalibrationProfile:
     source: str = "checkpoint_default"
     set_temperature: Optional[float] = None
     set_card_bias: Optional[Tuple[float, ...]] = None
+    set_decode_utility: str = "bayes_f1"
     tau_sel: Optional[float] = None
     min_dynamic_k: int = 2
     max_dynamic_k: int = 4
     suff_temperature: Optional[float] = None
     suff_bias: Optional[float] = None
     tau_stop: Optional[float] = None
+
+
+def _validate_set_decode_utility(value: Any) -> str:
+    if value is None:
+        return "bayes_f1"
+    util = str(value)
+    if util not in VALID_SET_DECODE_UTILITIES:
+        raise ValueError(
+            f"Unknown set_decode_utility={util!r}; expected one of {VALID_SET_DECODE_UTILITIES}"
+        )
+    return util
 
 
 def _validate_card_bias(values: Sequence[float], max_size: int) -> Tuple[float, ...]:
@@ -277,6 +293,7 @@ def resolve_calibration_profile(
         entry = checkpoint_profiles[prof]
         raw_t_set = _first_non_none(entry, "set_temperature", "t_set")
         raw_bias = entry.get("set_card_bias")
+        raw_util = entry.get("set_decode_utility")
         raw_tau_sel = _first_non_none(entry, "tau_sel", "tau_f1_1_4")
         raw_suff_t = entry.get("suff_temperature")
         raw_suff_b = entry.get("suff_bias")
@@ -299,6 +316,7 @@ def resolve_calibration_profile(
                 raw_t_set, "set_temperature", strictly_positive=True
             ),
             set_card_bias=entry_bias,
+            set_decode_utility=_validate_set_decode_utility(raw_util),
             tau_sel=_validate_finite_scalar(raw_tau_sel, "tau_sel"),
             min_dynamic_k=min_k,
             max_dynamic_k=max_k,

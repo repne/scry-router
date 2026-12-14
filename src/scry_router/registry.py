@@ -21,6 +21,7 @@ class ModelSpec:
     quantization: str  # "none" (BF16) or "int4" (packed W4/W8 GPTQ)
     revision: Optional[str] = None
     description: str = ""
+    default_calibration_profile: str = "default"
 
 
 MODEL_REGISTRY: Dict[str, ModelSpec] = {
@@ -69,6 +70,26 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         revision=None,
         description="Scry v2 4B (Mixed W4/W8 GPTQ, ~2.48 GiB VRAM / 2.41 GiB disk, <=0.17 pp BF16 parity, ~82 ms/pass)",
     ),
+    "v2.1-0.8b": ModelSpec(
+        alias="v2.1-0.8b",
+        repo_id="repne/Scry2.1-0.8B",
+        version="v2",
+        size="0.8B",
+        quantization="none",
+        revision=None,
+        description="Scry v2.1 0.8B Unified 1–4 Hop Router (Bidirectional FullAttn + LinkSetHead + u_1_4, BF16, ~1.5 GiB, ~25 ms/pass @ d=20)",
+        default_calibration_profile="mixed_1hop",
+    ),
+    "v2.1-4b": ModelSpec(
+        alias="v2.1-4b",
+        repo_id="repne/Scry2.1-4B",
+        version="v2",
+        size="4B",
+        quantization="none",
+        revision=None,
+        description="Scry v2.1 4B Unified 1–4 Hop Router (Bidirectional FullAttn + LinkSetHead + u_1_4, BF16, ~7.85 GiB, ~79 ms/pass @ d=20)",
+        default_calibration_profile="mixed_1hop",
+    ),
 }
 
 # Friendly shorthand aliases mapping to canonical registry keys.
@@ -88,6 +109,13 @@ _ALIAS_MAP: Dict[str, str] = {
     "scry-v2-4b": "v2-4b",
     "scry2-4b-w4w8": "v2-4b-w4w8",
     "scry-v2-4b-w4w8": "v2-4b-w4w8",
+    "v2.1": "v2.1-0.8b",
+    "scry2.1": "v2.1-0.8b",
+    "scry-v2.1": "v2.1-0.8b",
+    "scry2.1-0.8b": "v2.1-0.8b",
+    "scry-v2.1-0.8b": "v2.1-0.8b",
+    "scry2.1-4b": "v2.1-4b",
+    "scry-v2.1-4b": "v2.1-4b",
 }
 
 
@@ -112,7 +140,7 @@ def list_models(version: Optional[str] = None) -> List[ModelSpec]:
 
 
 def get_model_spec(name_or_alias: str) -> Optional[ModelSpec]:
-    """Look up a registered `ModelSpec` by canonical alias or shorthand."""
+    """Look up a registered `ModelSpec` by canonical alias, shorthand, or exact HF repo ID."""
     raw = str(name_or_alias).strip()
     if raw in MODEL_REGISTRY:
         return MODEL_REGISTRY[raw]
@@ -125,6 +153,9 @@ def get_model_spec(name_or_alias: str) -> Optional[ModelSpec]:
     mapped = _ALIAS_MAP.get(key)
     if mapped is not None:
         return MODEL_REGISTRY.get(mapped)
+    for spec in MODEL_REGISTRY.values():
+        if spec.repo_id.lower() == key:
+            return spec
     return None
 
 

@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 
-from scry_router.config import SET_MAX_SIZE, SET_TOP_M
+from scry_router.config import SET_MAX_SIZE, SET_TOP_M, VALID_SET_DECODE_UTILITIES
 
 _NEG = -1.0e4
 
@@ -64,8 +64,11 @@ class SubsetTables(nn.Module):
         self.register_buffer(
             "pair_j", torch.tensor([p[1] for p in pairs], dtype=torch.long), persistent=False
         )
-        self.register_buffer("f1_matrix", _f_beta_matrix(memb, 1.0), persistent=False)
+        f1_mat = _f_beta_matrix(memb, 1.0)
+        u14_mat = 0.25 * torch.eye(n_sub, dtype=torch.float32) + 0.75 * f1_mat
+        self.register_buffer("f1_matrix", f1_mat, persistent=False)
         self.register_buffer("f2_matrix", _f_beta_matrix(memb, 2.0), persistent=False)
+        self.register_buffer("u14_matrix", u14_mat, persistent=False)
 
     @property
     def n_subsets(self) -> int:
@@ -340,13 +343,19 @@ class LinkSetHead(nn.Module):
         )
 
     @torch.no_grad()
-    def decode(self, out: SetHeadOutputs, row: int = 0) -> Dict[str, Any]:
+    def decode(
+        self,
+        out: SetHeadOutputs,
+        row: int = 0,
+        utility: str = "bayes_f1",
+    ) -> Dict[str, Any]:
         return decode_from_log_probs(
             log_probs=out.log_probs[row],
             subset_valid=out.subset_valid[row],
             pi=out.pi[row],
             slot_valid=out.slot_valid[row],
             tables=self.tables,
+            utility=utility,
         )
 
 
@@ -374,8 +383,14 @@ def decode_from_log_probs(
     slot_valid: torch.Tensor,
     tables: SubsetTables,
     top_n_subsets: int = 5,
+    utility: str = "bayes_f1",
 ) -> Dict[str, Any]:
-    """Shared Bayes decoder over the `162` subsets."""
+    """Shared Bayes decoder over the `162` subsets supporting `"bayes_f1"` and `"u_1_4"`."""
+    eff_utility = str(utility)
+    if eff_utility not in VALID_SET_DECODE_UTILITIES:
+        raise ValueError(
+            f"Unknown set_decode_utility={eff_utility!r}; expected one of {VALID_SET_DECODE_UTILITIES}"
+        )
     t_dev = tables.card.device
     log_probs = log_probs.to(device=t_dev)
     subset_valid = subset_valid.to(device=t_dev)
@@ -389,6 +404,7 @@ def decode_from_log_probs(
             "set_selected_f2": [],
             "set_selected_map": [],
             "set_top_subsets": [],
+            "set_decode_utility": eff_utility,
         }
     lp = log_probs.float().masked_fill(~subset_valid, float("-inf"))
     probs = torch.softmax(lp, dim=-1)
@@ -404,7 +420,8 @@ def decode_from_log_probs(
             s_best = int(torch.argmax(lp.masked_fill(~mask_k, float("-inf"))).item())
             by_k[k] = _to_cands(s_best)
 
-    exp_f1 = (probs @ tables.f1_matrix.t()).masked_fill(~subset_valid, float("-inf"))
+    util_mat = tables.u14_matrix if eff_utility == "u_1_4" else tables.f1_matrix
+    exp_f1 = (probs @ util_mat.t()).masked_fill(~subset_valid, float("-inf"))
     exp_f2 = (probs @ tables.f2_matrix.t()).masked_fill(~subset_valid, float("-inf"))
     s_f1 = int(torch.argmax(exp_f1).item())
     s_f2 = int(torch.argmax(exp_f2).item())
@@ -424,4 +441,5 @@ def decode_from_log_probs(
         "set_selected_f2": _to_cands(s_f2),
         "set_selected_map": _to_cands(s_map),
         "set_top_subsets": top_subsets,
+        "set_decode_utility": eff_utility,
     }

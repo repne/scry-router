@@ -28,6 +28,7 @@ from scry_router.quantization import (
 from scry_router.registry import (
     ModelSpec,
     download_model,
+    get_model_spec,
     is_offline_env,
     list_models,
     resolve_checkpoint_path,
@@ -307,7 +308,7 @@ class ScryRouter:
         quantization: str = "auto",
         mode: str = "fast",
         selection_policy: str = "auto",
-        calibration_profile: str = "default",
+        calibration_profile: Optional[str] = None,
         set_card_bias: Optional[Sequence[float]] = None,
         device: Optional[torch.device | str] = None,
         dtype: Optional[torch.dtype] = None,
@@ -319,17 +320,17 @@ class ScryRouter:
         num_layers: Optional[int] = None,
         use_set_head: Optional[bool] = None,
     ) -> "ScryRouter":
-        """Load a Scry v1, v2, or layer-truncated router from a directory, preset alias, or HF repo ID.
+        """Load a Scry v1, v2, v2.1, or layer-truncated router from a directory, preset alias, or HF repo ID.
 
         Args:
-            path_or_model: Preset alias (`"v1-0.8b-w4w8"`, `"v2-0.8b"`, `"v2-4b"`, `"v2-4b-w4w8"`),
-                HF repo ID, or local directory.
+            path_or_model: Preset alias (`"v2.1-4b"`, `"v2.1-0.8b"`, `"v2-4b-w4w8"`, `"v2-4b"`,
+                `"v2-0.8b"`, `"v1-0.8b-w4w8"`), HF repo ID, or local directory.
             calibration_profile: Runtime multi-head calibration profile (`"default"`,
-                `"mixed_1hop"`, or `"single_hop"`). Under `"mixed_1hop"` / `"single_hop"`,
-                resolves overrides across Heads 1A, 1B, and 2 in strict 3-tier priority
-                (checkpoint-local `calibration_profiles.json` > built-in validated v2.1
-                Seed-42 presets for `Scry2-4B` / `Scry2-0.8B` > legacy scalar floor
-                fallback) without mutating checkpoint weights.
+                `"mixed_1hop"`, or `"single_hop"`). When `None`, uses the registered preset's
+                `default_calibration_profile` (`"mixed_1hop"` for `v2.1-*` presets; `"default"`
+                for all v1/v2 presets and local directories). Under `"mixed_1hop"` / `"single_hop"`,
+                resolves overrides across Heads 1A, 1B (including `set_decode_utility`), and 2 in
+                strict 3-tier priority without mutating checkpoint weights.
             set_card_bias: Optional explicit 4-float override for Head-1B `set_card_bias`.
             num_layers: Optional top-layer truncation (e.g. `24` or `28` on a 32-layer 4B checkpoint)
                 to drop upper transformer layers before moving weights to GPU.
@@ -345,9 +346,18 @@ class ScryRouter:
             raise ValueError(
                 f"Unknown selection_policy={selection_policy!r}; expected one of {VALID_SELECTION_POLICIES}"
             )
-        if calibration_profile not in VALID_CALIBRATION_PROFILES:
+
+        if calibration_profile is None:
+            spec = get_model_spec(str(path_or_model))
+            eff_cal_profile = (
+                spec.default_calibration_profile if spec is not None else "default"
+            )
+        else:
+            eff_cal_profile = str(calibration_profile)
+
+        if eff_cal_profile not in VALID_CALIBRATION_PROFILES:
             raise ValueError(
-                f"Unknown calibration_profile={calibration_profile!r}; "
+                f"Unknown calibration_profile={eff_cal_profile!r}; "
                 f"expected one of {VALID_CALIBRATION_PROFILES}"
             )
 
@@ -387,7 +397,7 @@ class ScryRouter:
                 quantization="int4",
                 mode=mode,
                 selection_policy=selection_policy,
-                calibration_profile=calibration_profile,
+                calibration_profile=eff_cal_profile,
                 set_card_bias=set_card_bias,
                 quant_meta=qmeta,
                 source_dir=cdir,
@@ -413,7 +423,7 @@ class ScryRouter:
             quantization="none",
             mode=mode,
             selection_policy=selection_policy,
-            calibration_profile=calibration_profile,
+            calibration_profile=eff_cal_profile,
             set_card_bias=set_card_bias,
             source_dir=cdir,
         )
@@ -483,6 +493,11 @@ class ScryRouter:
         """Effective Head-1B `set_card_bias` accounting for the active `calibration_profile` / override."""
         cal = self.resolved_calibration_profile()
         return list(cal.set_card_bias) if cal.set_card_bias is not None else self.model.set_card_bias
+
+    @property
+    def set_decode_utility(self) -> str:
+        """Effective Head-1B set decode utility (`"bayes_f1"` or `"u_1_4"`) for the active profile."""
+        return self.resolved_calibration_profile().set_decode_utility
 
     def set_calibration_profile(
         self,
@@ -562,6 +577,7 @@ class ScryRouter:
             "set_selected_f2",
             "set_selected_map",
             "set_top_subsets",
+            "set_decode_utility",
             "per_cand_token_scores",
         ):
             if key in raw:

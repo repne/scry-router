@@ -331,6 +331,7 @@ class ScryModel(nn.Module):
     def _empty_pool_result(
         return_token_scores: bool = False,
         effective_tau_stop: Optional[float] = None,
+        set_decode_utility: str = "bayes_f1",
     ) -> Dict[str, Any]:
         out: Dict[str, Any] = {
             "scores": [],
@@ -339,6 +340,7 @@ class ScryModel(nn.Module):
             "p_sufficient": 0.0,
             "suff_logit": -1e4,
             "stop_search": False,
+            "set_decode_utility": str(set_decode_utility),
             "bridge_terms": [],
             "spans": [],
         }
@@ -415,6 +417,7 @@ class ScryModel(nn.Module):
             return self._empty_pool_result(
                 return_token_scores=return_token_scores,
                 effective_tau_stop=eff_tau_stop_val,
+                set_decode_utility=cal.set_decode_utility,
             )
 
         if use_bidir and k_count >= 1:
@@ -545,6 +548,7 @@ class ScryModel(nn.Module):
             "suff_logit": suff_logit,
             "stop_search": stop_search,
             "effective_tau_stop": tau_stop,
+            "set_decode_utility": cal.set_decode_utility,
             "bridge_terms": [],
             "spans": [],
         }
@@ -612,9 +616,12 @@ class ScryModel(nn.Module):
                     k_count=k_count,
                     scores_avg=scores,
                     temperature_override=cal.set_temperature,
+                    utility=cal.set_decode_utility,
                 )
             else:
-                self._attach_set_outputs(out_dict, set_out, row=0)
+                self._attach_set_outputs(
+                    out_dict, set_out, row=0, utility=cal.set_decode_utility
+                )
         return out_dict
 
     def _decode_head3_anchors(
@@ -686,9 +693,10 @@ class ScryModel(nn.Module):
         out_dict: Dict[str, Any],
         set_out: SetHeadOutputs,
         row: int,
+        utility: str = "bayes_f1",
     ) -> None:
         assert self.set_head is not None
-        out_dict.update(self.set_head.decode(set_out, row=row))
+        out_dict.update(self.set_head.decode(set_out, row=row, utility=utility))
         out_dict["subset_logits_162"] = [
             float(x) for x in set_out.subset_logits[row].detach().float().cpu().tolist()
         ]
@@ -700,6 +708,7 @@ class ScryModel(nn.Module):
         k_count: int,
         scores_avg: Sequence[float],
         temperature_override: Optional[float] = None,
+        utility: str = "bayes_f1",
     ) -> None:
         assert self.set_head is not None
         tables = self.set_head.tables
@@ -757,6 +766,7 @@ class ScryModel(nn.Module):
             pi=torch.tensor(pi_pad, dtype=torch.long),
             slot_valid=slot_valid_t,
             tables=tables,
+            utility=utility,
         )
         out_dict.update(dec)
         out_dict["subset_logits_162"] = [float(x) for x in subset_logits_162.tolist()]
@@ -819,6 +829,7 @@ class ScryModel(nn.Module):
                     results[i] = self._empty_pool_result(
                         return_token_scores=return_token_scores,
                         effective_tau_stop=tau_stop,
+                        set_decode_utility=cal.set_decode_utility,
                     )
                 else:
                     non_empty_indices.append(i)
@@ -927,6 +938,7 @@ class ScryModel(nn.Module):
                         "suff_logit": suff_logit,
                         "stop_search": stop_search_b,
                         "effective_tau_stop": eff_tau_stop_b,
+                        "set_decode_utility": cal.set_decode_utility,
                         "bridge_terms": [],
                         "spans": [],
                     }
@@ -972,7 +984,9 @@ class ScryModel(nn.Module):
                             }
 
                     if self.set_head is not None and set_out is not None:
-                        self._attach_set_outputs(out_dict, set_out, row=row_b)
+                        self._attach_set_outputs(
+                            out_dict, set_out, row=row_b, utility=cal.set_decode_utility
+                        )
                     results[orig_i] = out_dict
 
             return [r for r in results if r is not None]

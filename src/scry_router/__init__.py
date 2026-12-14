@@ -16,6 +16,7 @@ from scry_router.config import (
     VALID_QUANTIZATIONS,
     VALID_ROUTER_MODES,
     VALID_SELECTION_POLICIES,
+    VALID_SET_DECODE_UTILITIES,
     ResolvedCalibrationProfile,
     ScryConfig,
     resolve_calibration_profile,
@@ -98,4 +99,5 @@ __all__ = [
     "VALID_OPERATING_POINTS",
     "VALID_SELECTION_POLICIES",
     "VALID_CALIBRATION_PROFILES",
+    "VALID_SET_DECODE_UTILITIES",
 ]

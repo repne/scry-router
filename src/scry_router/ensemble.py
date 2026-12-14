@@ -149,6 +149,10 @@ class ScryEnsemble:
             return list(cal.set_card_bias)
         return list(getattr(self.model, "set_card_bias", [0.0, 0.0, 0.0, 0.0]))
 
+    @property
+    def set_decode_utility(self) -> str:
+        return self._resolve_cal()[2].set_decode_utility
+
     def resolve_k_ens(self, pool_size: int, override: Optional[int] = None) -> int:
         if override is not None:
             return max(1, int(override))
@@ -227,6 +231,7 @@ class ScryEnsemble:
                 "suff_logit": -1e4,
                 "stop_search": False,
                 "effective_tau_stop": eff_tau_stop,
+                "set_decode_utility": cal.set_decode_utility,
                 "bridge_terms": [],
                 "spans": [],
                 "k_ens": 0,
@@ -531,6 +536,7 @@ class ScryEnsemble:
                 ]
                 bridge_terms = [(term_surface[k][1], float(v * inv_k)) for k, v in sorted_terms]
 
+        eff_utility = cal.set_decode_utility if cal is not None else "bayes_f1"
         out_dict: Dict[str, Any] = {
             "scores": scores_avg,
             "probs": probs_avg,
@@ -539,6 +545,7 @@ class ScryEnsemble:
             "suff_logit": suff_logit_avg,
             "stop_search": stop_search,
             "effective_tau_stop": tau_stop,
+            "set_decode_utility": eff_utility,
             "bridge_terms": bridge_terms,
             "spans": spans_all,
             "k_ens": int(eff_k_ens),
@@ -579,6 +586,7 @@ class ScryEnsemble:
                 pi=torch.tensor(pi_pad, dtype=torch.long),
                 slot_valid=slot_valid_t,
                 tables=self._tables,
+                utility=eff_utility,
             )
             out_dict.update(dec)
             out_dict["subset_logits_162"] = [float(x) for x in subset_logits_162.tolist()]
@@ -678,6 +686,7 @@ class ScryEnsemble:
                         "suff_logit": -1e4,
                         "stop_search": False,
                         "effective_tau_stop": eff_tau_stop,
+                        "set_decode_utility": cal.set_decode_utility,
                         "bridge_terms": [],
                         "spans": [],
                         "k_ens": 0,
