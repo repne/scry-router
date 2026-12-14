@@ -1,4 +1,4 @@
-"""Tests for packed W4/W8 runtime loader (v1, v2, and layer-truncated) & zero external repo imports."""
+"""Tests for packed W4/W8 runtime loader (v2, v2.1, and layer-truncated) & zero external repo imports."""
 
 from __future__ import annotations
 
@@ -45,17 +45,17 @@ def test_packed_int4_int8_and_embedding_forward_shapes() -> None:
     assert out_empty.shape == (1, 0, 32)
 
 
-@pytest.mark.parametrize("version", ["v1", "v2"])
-def test_load_packed_w4w8_checkpoint_and_layer_truncation(version: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize("use_set_head", [True, False])
+def test_load_packed_w4w8_checkpoint_and_layer_truncation(use_set_head: bool, tmp_path: Path) -> None:
     model = make_tiny_scry_model(
-        version=version,
+        use_set_head=use_set_head,
         num_hidden_layers=12,
         hidden_size=32,
         intermediate_size=64,
         vocab_size=256,
         seed=77,
     )
-    qdir = write_test_packed_checkpoint(model, tmp_path / f"packed_{version}", group_size=16)
+    qdir = write_test_packed_checkpoint(model, tmp_path / f"packed_sh_{int(use_set_head)}", group_size=16)
 
     cands = make_sample_candidates(9)
     q = "Where was Christopher Nolan born?"
@@ -66,7 +66,7 @@ def test_load_packed_w4w8_checkpoint_and_layer_truncation(version: str, tmp_path
         tokenizer=model.tokenizer,
         local_files_only=True,
     )
-    assert loaded.version == version
+    assert loaded.version == "v2"
     assert loaded.quantization == "int4"
     assert loaded.num_layers == 12
     assert loaded.model.backbone.embed_tokens.qweight.dtype == torch.uint8
@@ -82,7 +82,7 @@ def test_load_packed_w4w8_checkpoint_and_layer_truncation(version: str, tmp_path
         tokenizer=model.tokenizer,
         local_files_only=True,
     )
-    assert direct_model.version == version
+    assert direct_model.version == "v2"
     direct_pred = direct_model.predict_pool(q, cands)
     torch.testing.assert_close(
         torch.tensor(direct_pred["scores"]), torch.tensor(res.scores), atol=1e-5, rtol=1e-5
@@ -103,21 +103,21 @@ def test_load_packed_w4w8_checkpoint_and_layer_truncation(version: str, tmp_path
 
 
 def test_packed_checkpoint_float16_keeps_fp32_rope_and_missing_set_head_raises(tmp_path: Path) -> None:
-    model_v1 = make_tiny_scry_model(
-        version="v1",
+    model_no_set = make_tiny_scry_model(
+        use_set_head=False,
         num_hidden_layers=12,
         hidden_size=32,
         intermediate_size=64,
         vocab_size=256,
         seed=89,
     )
-    qdir = write_test_packed_checkpoint(model_v1, tmp_path / "packed_v1_fp16", group_size=16)
+    qdir = write_test_packed_checkpoint(model_no_set, tmp_path / "packed_fp16", group_size=16)
 
     loaded_fp16 = ScryRouter.from_pretrained(
         qdir,
         quantization="auto",
         dtype=torch.float16,
-        tokenizer=model_v1.tokenizer,
+        tokenizer=model_no_set.tokenizer,
         local_files_only=True,
     )
     rope = loaded_fp16.model.backbone.rotary_emb
@@ -127,7 +127,7 @@ def test_packed_checkpoint_float16_keeps_fp32_rope_and_missing_set_head_raises(t
         ScryRouter.from_pretrained(
             qdir,
             quantization="auto",
-            tokenizer=model_v1.tokenizer,
+            tokenizer=model_no_set.tokenizer,
             local_files_only=True,
             use_set_head=True,
         )

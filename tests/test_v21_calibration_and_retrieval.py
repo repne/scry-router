@@ -327,7 +327,7 @@ def test_three_tier_profile_resolution_and_override_composition() -> None:
 def test_checkpoint_calibration_profiles_autoload_multihead_and_cli_info(
     packed: bool, tmp_path: Path, capsys
 ) -> None:
-    model = make_tiny_scry_model(version="v2", num_hidden_layers=12, seed=107)
+    model = make_tiny_scry_model(use_set_head=True, num_hidden_layers=12, seed=107)
     with torch.no_grad():
         model.set_head.set_card_bias.copy_(torch.tensor([-6.0, 0.0, 0.5, 4.0]))
         model.set_head.set_temperature.fill_(1.5)
@@ -727,7 +727,7 @@ def test_multihop_search_batch_active_slot_compaction_and_single_parity() -> Non
         assert br.best_round_idx == sr.best_round_idx
 
     # Real tiny Scry v2 model parity between search(...) and search_batch(...)
-    real_router = ScryRouter.from_model(make_tiny_scry_model(version="v2", seed=111))
+    real_router = ScryRouter.from_model(make_tiny_scry_model(use_set_head=True, seed=111))
     mh_real = MultiHopRetriever(
         router=real_router,
         retriever=bm25,
@@ -797,7 +797,7 @@ def test_u14_composite_utility_exact_parity_and_singleton_dehedging() -> None:
 def test_v21_calibration_profiles_u14_wiring_and_default_profile_semantics(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    model = make_tiny_scry_model(version="v2", num_hidden_layers=8, seed=121)
+    model = make_tiny_scry_model(use_set_head=True, num_hidden_layers=8, seed=121)
     ckpt_dir = write_test_bf16_checkpoint(model, tmp_path / "ckpt_v21")
 
     # Inline v2.1 calibration_profiles.json matching schema_version="scry_v21_calibration_profiles_v1"

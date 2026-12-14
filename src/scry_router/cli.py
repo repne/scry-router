@@ -47,7 +47,7 @@ def _cmd_models(args: argparse.Namespace) -> int:
         return 0
     for s in specs:
         rev = f"@{s.revision}" if s.revision else ""
-        print(f"{s.alias:14s}  [{s.version} {s.size:4s}]  {s.repo_id}{rev}")
+        print(f"{s.alias:14s}  [{s.version:4s} {s.size:4s}]  {s.repo_id}{rev}")
         if s.description:
             print(f"                {s.description}")
     return 0
@@ -185,17 +185,17 @@ def _cmd_route(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="scry-router",
-        description="Production zero-decode prefill router CLI for Scry v1 & v2.",
+        description="Production zero-decode prefill router CLI for Scry v2 & v2.1.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_models = sub.add_parser("models", help="List registered Scry v1 and v2 HuggingFace presets.")
-    p_models.add_argument("--version", choices=("v1", "v2"), default=None)
+    p_models = sub.add_parser("models", help="List registered Scry v2 and v2.1 HuggingFace presets.")
+    p_models.add_argument("--version", choices=("v2", "v2.1"), default=None)
     p_models.add_argument("--json", action="store_true")
     p_models.set_defaults(func=_cmd_models)
 
-    p_dl = sub.add_parser("download", help="Download a Scry v1 or v2 checkpoint from HuggingFace Hub.")
-    p_dl.add_argument("model", help="Preset alias (e.g. v1-0.8b-w4w8, v2-4b) or HF repo ID.")
+    p_dl = sub.add_parser("download", help="Download a Scry v2 or v2.1 checkpoint from HuggingFace Hub.")
+    p_dl.add_argument("model", help="Preset alias (e.g. v2.1-4b, v2-4b-w4w8) or HF repo ID.")
     p_dl.add_argument("--revision", default=None)
     p_dl.add_argument("--cache-dir", default=None)
     p_dl.add_argument("--local-dir", default=None)
@@ -203,7 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--local-files-only", action="store_true", default=None)
     p_dl.set_defaults(func=_cmd_download)
 
-    p_info = sub.add_parser("info", help="Inspect a Scry v1 or v2 checkpoint.")
+    p_info = sub.add_parser("info", help="Inspect a Scry v2 or v2.1 checkpoint.")
     p_info.add_argument("checkpoint", help="Local checkpoint directory, preset alias, or HF repo ID.")
     p_info.add_argument("--revision", default=None)
     p_info.add_argument("--token", default=None, help="HuggingFace token (or set HF_TOKEN).")

@@ -209,7 +209,7 @@ def _interleave_unique(
 
 
 class MultiHopRetriever:
-    """Zero-decode multi-round retriever supporting both Scry v1 (2-round) and Scry v2 (T-round frontier).
+    """Zero-decode multi-round retriever for Scry v2 & v2.1 (frontier and global expansion).
 
     Works with `BM25Index` or any custom retriever implementing `RetrieverProtocol`
     (`search_text(query, k, exclude_ids)` + `get_document(doc_id)`).
@@ -296,9 +296,10 @@ class MultiHopRetriever:
         return merged, query_desc
 
     def _resolve_strategy(self, eff_rounds: int) -> str:
+        del eff_rounds
         strategy = self.expansion_strategy
         if strategy == "auto":
-            return "frontier" if (self.router.version == "v2" or eff_rounds >= 3) else "global"
+            return "frontier"
         return strategy
 
     def _expand_pool_for_round(
@@ -387,7 +388,7 @@ class MultiHopRetriever:
                         exclude_set.add(h)
                         added_ids.append(h)
         else:
-            # Global v1-style AdaSparse + GLR span expansion.
+            # Unsplit global AdaSparse + GLR span expansion (useful for single-chain lexical BM25).
             kept_t = [
                 (t, w)
                 for t, w in route_out.bridge_terms

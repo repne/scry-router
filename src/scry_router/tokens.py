@@ -1,4 +1,4 @@
-"""Sentinel token helpers and inference input packing for Scry v1 & v2."""
+"""Sentinel token helpers and inference input packing for Scry v2 & v2.1."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ class PackedPool:
     query_start: int
     perm: List[int]
     inv_perm: List[int]
-    order_mode: str = "query_prefix_repeat"
+    order_mode: str = "cand_bi_fullattn"
 
 
 def _tokenize_with_offsets(
@@ -172,7 +172,7 @@ class ScryInputPacker:
         self,
         tokenizer: Any,
         sentinel_ids: Sequence[int] = SENTINEL_ID_LIST,
-        order_mode: str = "query_prefix_repeat",
+        order_mode: str = "cand_bi_fullattn",
         max_cand_tokens: int = 256,
         max_query_tokens: int = 128,
         sep_text: str = "\n\n---\n\n",
@@ -305,5 +305,5 @@ def collate_packed_pools(
         "query_starts": query_starts,
         "cand_spans": cand_spans_batch,
         "cand_valid_mask": cand_valid_mask,
-        "order_mode": pools[0].order_mode if pools else "query_prefix_repeat",
+        "order_mode": pools[0].order_mode if pools else "cand_bi_fullattn",
     }

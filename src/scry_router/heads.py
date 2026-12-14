@@ -1,4 +1,4 @@
-"""Scry v1/v2 inference heads: Multi-Hop Ranker (Head 1A), Sufficiency Gate (Head 2), Bridge Pointer (Head 3)."""
+"""Scry v2/v2.1 inference heads: Multi-Hop Ranker (Head 1A), Sufficiency Gate (Head 2), Bridge Pointer (Head 3)."""
 
 from __future__ import annotations
 

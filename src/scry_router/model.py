@@ -1,4 +1,4 @@
-"""ScryModel: Unified zero-decode multi-hop prefill engine for Scry v1 & v2 (including truncated variants)."""
+"""ScryModel: Unified zero-decode multi-hop prefill engine for Scry v2 & v2.1 (including truncated variants)."""
 
 from __future__ import annotations
 
@@ -38,14 +38,13 @@ from scry_router.registry import is_offline_env, resolve_checkpoint_path
 from scry_router.set_head import (
     LinkSetHead,
     SetHeadOutputs,
-    decode_from_log_probs,
     load_set_head_state,
 )
 from scry_router.tokens import ScryInputPacker, collate_packed_pools
 
 
 class ScryModel(nn.Module):
-    """Zero-decode multi-hop prefill engine wrapping Qwen3.5 hybrid backbones (v1, v2, and truncated)."""
+    """Zero-decode multi-hop prefill engine wrapping Qwen3.5 hybrid backbones (v2, v2.1, and truncated)."""
 
     def __init__(
         self,
@@ -116,7 +115,6 @@ class ScryModel(nn.Module):
             max_cand_tokens=config.max_cand_tokens,
             max_query_tokens=config.max_query_tokens,
         )
-        self.bidir_ensemble: bool = False
         self.calibration_profiles: Optional[Dict[str, Any]] = None
 
     def resolve_calibration_profile(
@@ -150,7 +148,7 @@ class ScryModel(nn.Module):
 
     @property
     def version(self) -> str:
-        """Return `'v2'` if v2 features are enabled, else `'v1'`."""
+        """Return `'v2'` (all supported checkpoints use Scry v2/v2.1 architecture)."""
         return self.config.scry_version
 
     @property
@@ -202,7 +200,7 @@ class ScryModel(nn.Module):
         num_layers: Optional[int] = None,
         use_set_head: Optional[bool] = None,
     ) -> "ScryModel":
-        """Load any Scry v1, v2, or layer-truncated checkpoint (local dir, preset alias, or HF repo ID)."""
+        """Load any Scry v2, v2.1, or layer-truncated checkpoint (local dir, preset alias, or HF repo ID)."""
         ckpt_dir = resolve_checkpoint_path(
             path_or_model,
             revision=revision,
@@ -249,23 +247,16 @@ class ScryModel(nn.Module):
             if cand_bi_use_flex is None
             else bool(cand_bi_use_flex)
         )
-        if self.config.order_mode == "cand_bi_fullattn":
-            if token_to_cand is None or query_starts is None:
-                raise ValueError("cand_bi_fullattn requires token_to_cand and query_starts")
-            model_attn_mask: Any = build_cand_bi_attention_mapping(
-                token_to_cand=token_to_cand,
-                query_starts=query_starts,
-                attention_mask_2d=attention_mask,
-                dtype=self.backbone_dtype,
-                attn_implementation=self.config.attn_implementation,
-                use_flex=use_flex,
-            )
-        else:
-            model_attn_mask = (
-                attention_mask
-                if (attention_mask is not None and bool((attention_mask == 0).any()))
-                else None
-            )
+        if token_to_cand is None or query_starts is None:
+            raise ValueError("cand_bi_fullattn requires token_to_cand and query_starts")
+        model_attn_mask: Any = build_cand_bi_attention_mapping(
+            token_to_cand=token_to_cand,
+            query_starts=query_starts,
+            attention_mask_2d=attention_mask,
+            dtype=self.backbone_dtype,
+            attn_implementation=self.config.attn_implementation,
+            use_flex=use_flex,
+        )
 
         self.collector.begin(tail_positions=tail_positions, attention_mask_2d=attention_mask)
         try:
@@ -301,7 +292,6 @@ class ScryModel(nn.Module):
         bm25: Optional[Any] = None,
         ada_cfg: Optional[Dict[str, Any]] = None,
         glr_cfg: Optional[Dict[str, Any]] = None,
-        bidir_ensemble: Optional[bool] = None,
         cand_bi_use_flex: Optional[bool] = None,
         decode_spans: bool = True,
         bridge_anchor_mode: Optional[str] = None,
@@ -309,7 +299,7 @@ class ScryModel(nn.Module):
         calibration_profile: str = "default",
         set_card_bias: Optional[Sequence[float]] = None,
     ) -> Dict[str, Any]:
-        """Single zero-decode prefill pass returning candidate scores, sufficiency, bridge terms & v2 set outputs."""
+        """Single zero-decode prefill pass returning candidate scores, sufficiency, bridge terms & set outputs."""
         with self._forward_lock:
             self.eval()
             return self._predict_pool_impl(
@@ -318,7 +308,6 @@ class ScryModel(nn.Module):
                 bm25=bm25,
                 ada_cfg=ada_cfg,
                 glr_cfg=glr_cfg,
-                bidir_ensemble=bidir_ensemble,
                 cand_bi_use_flex=cand_bi_use_flex,
                 decode_spans=decode_spans,
                 bridge_anchor_mode=bridge_anchor_mode,
@@ -385,7 +374,6 @@ class ScryModel(nn.Module):
         bm25: Optional[Any] = None,
         ada_cfg: Optional[Dict[str, Any]] = None,
         glr_cfg: Optional[Dict[str, Any]] = None,
-        bidir_ensemble: Optional[bool] = None,
         cand_bi_use_flex: Optional[bool] = None,
         decode_spans: bool = True,
         bridge_anchor_mode: Optional[str] = None,
@@ -410,7 +398,6 @@ class ScryModel(nn.Module):
             else float(self.heads.tau_stop.detach().cpu().item())
         )
         dev = self.device
-        use_bidir = self.bidir_ensemble if bidir_ensemble is None else bool(bidir_ensemble)
         k_count = len(candidates)
 
         if k_count == 0:
@@ -420,19 +407,8 @@ class ScryModel(nn.Module):
                 set_decode_utility=cal.set_decode_utility,
             )
 
-        if use_bidir and k_count >= 1:
-            packed_fwd = self.packer.pack_inference(question, candidates, perm=list(range(k_count)))
-            packed_rev = self.packer.pack_inference(
-                question, candidates, perm=list(range(k_count - 1, -1, -1))
-            )
-            batch = collate_packed_pools([packed_fwd, packed_rev], pad_token_id=self.pad_token_id)
-            packed = packed_fwd
-            bsz = 2
-        else:
-            packed = self.packer.pack_inference(question, candidates)
-            packed_rev = None
-            batch = collate_packed_pools([packed], pad_token_id=self.pad_token_id)
-            bsz = 1
+        packed = self.packer.pack_inference(question, candidates)
+        batch = collate_packed_pools([packed], pad_token_id=self.pad_token_id)
 
         input_ids = batch["input_ids"].to(dev)
         attention_mask = batch["attention_mask"].to(dev)
@@ -491,35 +467,10 @@ class ScryModel(nn.Module):
                 temperature_override=cal.set_temperature,
             )
 
-        if use_bidir and bsz == 2:
-            s_fwd = head_out.cand_scores[0, :k_count]
-            s_rev = torch.flip(head_out.cand_scores[1, :k_count], dims=[0])
-            cand_scores_avg = 0.5 * (s_fwd + s_rev)
-            max_sc = (
-                cand_scores_avg.max()
-                if cand_scores_avg.numel() > 0
-                else cand_scores_avg.new_tensor(0.0)
-            )
-            member_logits_avg = (
-                self.heads.alpha_0 * cand_scores_avg
-                + self.heads.alpha_1 * (cand_scores_avg - max_sc)
-                + self.heads.beta_0
-            )
-            member_probs_avg = torch.sigmoid(member_logits_avg)
-
-            suff_logit_t = 0.5 * (head_out.suff_logits[0] + head_out.suff_logits[1])
-            temp = self.heads.suff_temperature.clamp(min=1e-3)
-            p_suff_t = torch.sigmoid((suff_logit_t + self.heads.suff_bias) / temp)
-
-            scores = [float(x) for x in cand_scores_avg.detach().cpu().tolist()]
-            probs = [float(x) for x in member_probs_avg.detach().cpu().tolist()]
-            default_p_suff = float(p_suff_t.detach().cpu().item())
-            suff_logit = float(suff_logit_t.detach().cpu().item())
-        else:
-            scores = [float(x) for x in head_out.cand_scores[0].detach().cpu().tolist()]
-            probs = [float(x) for x in head_out.member_probs[0].detach().cpu().tolist()]
-            default_p_suff = float(head_out.suff_probs[0].detach().cpu().item())
-            suff_logit = float(head_out.suff_logits[0].detach().cpu().item())
+        scores = [float(x) for x in head_out.cand_scores[0].detach().cpu().tolist()]
+        probs = [float(x) for x in head_out.member_probs[0].detach().cpu().tolist()]
+        default_p_suff = float(head_out.suff_probs[0].detach().cpu().item())
+        suff_logit = float(head_out.suff_logits[0].detach().cpu().item())
 
         p_suff, tau_stop, stop_search = self._compute_effective_suff(
             suff_logit=suff_logit,
@@ -560,29 +511,15 @@ class ScryModel(nn.Module):
 
             span_chunks_map: Dict[int, torch.Tensor] = {}
             cs_map: Dict[int, List[Tuple[int, int]]] = {}
-            if use_bidir and bsz == 2 and packed_rev is not None:
-                span_fwd = head_out.span_logits[0].detach().float().cpu()
-                span_rev = head_out.span_logits[1].detach().float().cpu()
-                for c_idx in target_cands:
-                    s0, e0 = packed.cand_token_spans[c_idx]
-                    s1, e1 = packed_rev.cand_token_spans[k_count - 1 - c_idx]
-                    n_tok = min(max(0, e0 - s0), max(0, e1 - s1))
-                    span_chunks_map[c_idx] = (
-                        0.5 * (span_fwd[s0 : s0 + n_tok] + span_rev[s1 : s1 + n_tok])
-                        if n_tok > 0
-                        else torch.zeros((0,), dtype=torch.float32)
-                    )
-                    cs_map[c_idx] = packed.cand_char_spans[c_idx][:n_tok]
-            else:
-                span_row = head_out.span_logits[0].detach().float().cpu()
-                for c_idx in target_cands:
-                    s_idx, e_idx = packed.cand_token_spans[c_idx]
-                    span_chunks_map[c_idx] = (
-                        span_row[s_idx:e_idx]
-                        if e_idx > s_idx
-                        else torch.zeros((0,), dtype=torch.float32)
-                    )
-                    cs_map[c_idx] = packed.cand_char_spans[c_idx]
+            span_row = head_out.span_logits[0].detach().float().cpu()
+            for c_idx in target_cands:
+                s_idx, e_idx = packed.cand_token_spans[c_idx]
+                span_chunks_map[c_idx] = (
+                    span_row[s_idx:e_idx]
+                    if e_idx > s_idx
+                    else torch.zeros((0,), dtype=torch.float32)
+                )
+                cs_map[c_idx] = packed.cand_char_spans[c_idx]
 
             if decode_spans:
                 kept_terms, spans = self._decode_head3_anchors(
@@ -609,19 +546,7 @@ class ScryModel(nn.Module):
                 }
 
         if self.set_head is not None and set_out is not None:
-            if use_bidir and bsz == 2:
-                self._attach_bidir_set_outputs(
-                    out_dict,
-                    set_out=set_out,
-                    k_count=k_count,
-                    scores_avg=scores,
-                    temperature_override=cal.set_temperature,
-                    utility=cal.set_decode_utility,
-                )
-            else:
-                self._attach_set_outputs(
-                    out_dict, set_out, row=0, utility=cal.set_decode_utility
-                )
+            self._attach_set_outputs(out_dict, set_out, row=0, utility=cal.set_decode_utility)
         return out_dict
 
     def _decode_head3_anchors(
@@ -700,76 +625,6 @@ class ScryModel(nn.Module):
         out_dict["subset_logits_162"] = [
             float(x) for x in set_out.subset_logits[row].detach().float().cpu().tolist()
         ]
-
-    def _attach_bidir_set_outputs(
-        self,
-        out_dict: Dict[str, Any],
-        set_out: SetHeadOutputs,
-        k_count: int,
-        scores_avg: Sequence[float],
-        temperature_override: Optional[float] = None,
-        utility: str = "bayes_f1",
-    ) -> None:
-        assert self.set_head is not None
-        tables = self.set_head.tables
-        t_set = max(
-            float(temperature_override)
-            if temperature_override is not None
-            else float(self.set_head.set_temperature.detach().cpu().item()),
-            1e-4,
-        )
-        m_slots = int(tables.m)
-        orig_prob_sum: Dict[Tuple[int, ...], float] = {}
-
-        perms = [list(range(k_count)), list(range(k_count - 1, -1, -1))]
-        for row_idx, perm in enumerate(perms):
-            lp = set_out.log_probs[row_idx].detach().float().cpu()
-            valid = set_out.subset_valid[row_idx].detach().bool().cpu()
-            pi_row = [int(x) for x in set_out.pi[row_idx].detach().cpu().tolist()]
-            pr = torch.softmax(lp.masked_fill(~valid, float("-inf")), dim=-1).numpy()
-            for s_idx, sub_slots in enumerate(tables.subsets):
-                if not bool(valid[s_idx].item()):
-                    continue
-                p_val = float(pr[s_idx])
-                if p_val <= 0.0:
-                    continue
-                orig_sub = tuple(sorted(int(perm[pi_row[r]]) for r in sub_slots))
-                orig_prob_sum[orig_sub] = orig_prob_sum.get(orig_sub, 0.0) + 0.5 * p_val
-
-        order_avg = sorted(range(k_count), key=lambda j: (-float(scores_avg[j]), j))
-        top_m_orig = order_avg[: min(m_slots, k_count)]
-        n_valid = len(top_m_orig)
-
-        n_sub = tables.n_subsets
-        probs_162 = np.zeros(n_sub, dtype=np.float64)
-        valid_162 = np.zeros(n_sub, dtype=bool)
-        for s_idx, sub_slots in enumerate(tables.subsets):
-            if all(r < n_valid for r in sub_slots):
-                valid_162[s_idx] = True
-                orig_sub = tuple(sorted(top_m_orig[r] for r in sub_slots))
-                probs_162[s_idx] = orig_prob_sum.get(orig_sub, 0.0)
-
-        tot_p = float(probs_162.sum())
-        if tot_p > 1e-12:
-            probs_162 /= tot_p
-        else:
-            probs_162 = np.where(valid_162, 1.0 / max(1, int(valid_162.sum())), 0.0)
-
-        log_p_162 = np.where(valid_162, np.log(np.clip(probs_162, 1e-12, 1.0)), -1.0e4)
-        subset_logits_162 = np.where(valid_162, log_p_162 * t_set, -1.0e4)
-        pi_pad = top_m_orig + [0] * max(0, m_slots - n_valid)
-        slot_valid_t = torch.tensor([i < n_valid for i in range(m_slots)], dtype=torch.bool)
-
-        dec = decode_from_log_probs(
-            log_probs=torch.tensor(log_p_162, dtype=torch.float32),
-            subset_valid=torch.tensor(valid_162, dtype=torch.bool),
-            pi=torch.tensor(pi_pad, dtype=torch.long),
-            slot_valid=slot_valid_t,
-            tables=tables,
-            utility=utility,
-        )
-        out_dict.update(dec)
-        out_dict["subset_logits_162"] = [float(x) for x in subset_logits_162.tolist()]
 
     @torch.inference_mode()
     def predict_pool_batch(
@@ -1002,7 +857,7 @@ class ScryModel(nn.Module):
         num_layers: Optional[int] = None,
         use_set_head: Optional[bool] = None,
     ) -> "ScryModel":
-        """Load a saved Scry v1, v2, or layer-truncated checkpoint (BF16 or packed W4/W8) from disk."""
+        """Load a saved Scry v2, v2.1, or layer-truncated checkpoint (BF16 or packed W4/W8) from disk."""
         from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
         from scry_router.quantization import (

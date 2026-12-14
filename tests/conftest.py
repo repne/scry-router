@@ -117,15 +117,15 @@ def make_tiny_qwen35_lm(
 
 
 def make_tiny_scry_model(
-    version: str = "v2",
     *,
+    use_set_head: bool = True,
     num_hidden_layers: int = 12,
     hidden_size: int = 32,
     intermediate_size: int = 64,
     vocab_size: int = 256,
     seed: int = 13,
 ) -> ScryModel:
-    """Build a tiny Scry v1 or v2 `ScryModel` for fast CPU tests."""
+    """Build a tiny Scry v2 / v2.1 `ScryModel` (full or head-chopped) for fast CPU tests."""
     tok = MockOffsetTokenizer(vocab_size=vocab_size)
     lm = make_tiny_qwen35_lm(
         num_hidden_layers=num_hidden_layers,
@@ -140,22 +140,14 @@ def make_tiny_scry_model(
         seed=seed,
     )
     sids = resolve_sentinel_ids_for_vocab(vocab_size)
-    if version == "v1":
-        cfg = ScryConfig.v1(
-            model_id="tiny-qwen35-v1",
-            order_mode="query_prefix_repeat",
-            sentinel_ids=sids,
-        )
-    elif version == "v2":
-        cfg = ScryConfig.v2(
-            model_id="tiny-qwen35-v2",
-            sentinel_ids=sids,
-            set_d_model=32,
-            set_n_heads=4,
-            set_n_layers=2,
-        )
-    else:
-        raise ValueError(f"Unknown version={version!r}")
+    cfg = ScryConfig.v2(
+        model_id="tiny-qwen35-v2",
+        sentinel_ids=sids,
+        use_set_head=bool(use_set_head),
+        set_d_model=32,
+        set_n_heads=4,
+        set_n_layers=2,
+    )
     return ScryModel(lm, tok, cfg)
 
 

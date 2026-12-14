@@ -1,4 +1,4 @@
-"""scry-router: Self-contained production zero-decode prefill router for Scry v1 & v2."""
+"""scry-router: Self-contained production zero-decode prefill router for Scry v2 & v2.1."""
 
 from scry_router.calibration import (
     clopper_pearson_lower_bound,
@@ -59,7 +59,7 @@ __all__ = [
     "ScryEnsemble",
     "ScryModel",
     "ScryConfig",
-    # Registry & downloads (v1 & v2)
+    # Registry & downloads (v2 & v2.1)
     "ModelSpec",
     "MODEL_REGISTRY",
     "list_models",

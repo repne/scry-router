@@ -1,4 +1,4 @@
-"""Model registry and HuggingFace Hub download helpers for Scry v1 & v2 checkpoints."""
+"""Model registry and HuggingFace Hub download helpers for Scry v2 & v2.1 checkpoints."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ class ModelSpec:
 
     alias: str
     repo_id: str
-    version: str  # "v1" or "v2"
+    version: str  # "v2" or "v2.1"
     size: str  # "0.8B" or "4B"
     quantization: str  # "none" (BF16) or "int4" (packed W4/W8 GPTQ)
     revision: Optional[str] = None
@@ -25,24 +25,6 @@ class ModelSpec:
 
 
 MODEL_REGISTRY: Dict[str, ModelSpec] = {
-    "v1-0.8b": ModelSpec(
-        alias="v1-0.8b",
-        repo_id="repne/scry-0.8b-omni",
-        version="v1",
-        size="0.8B",
-        quantization="none",
-        revision="v1.0.0",
-        description="Scry v1 0.8B Omni (BF16, ~1.44 GiB, ~19 ms/pass)",
-    ),
-    "v1-0.8b-w4w8": ModelSpec(
-        alias="v1-0.8b-w4w8",
-        repo_id="repne/scry-0.8b-omni-w4w8",
-        version="v1",
-        size="0.8B",
-        quantization="int4",
-        revision="v1.0.0",
-        description="Scry v1 0.8B Omni (Mixed W4/W8 GPTQ, ~533 MiB, ~21 ms/pass)",
-    ),
     "v2-0.8b": ModelSpec(
         alias="v2-0.8b",
         repo_id="repne/Scry2-0.8B",
@@ -73,7 +55,7 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
     "v2.1-0.8b": ModelSpec(
         alias="v2.1-0.8b",
         repo_id="repne/Scry2.1-0.8B",
-        version="v2",
+        version="v2.1",
         size="0.8B",
         quantization="none",
         revision=None,
@@ -83,7 +65,7 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
     "v2.1-4b": ModelSpec(
         alias="v2.1-4b",
         repo_id="repne/Scry2.1-4B",
-        version="v2",
+        version="v2.1",
         size="4B",
         quantization="none",
         revision=None,
@@ -94,10 +76,6 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
 
 # Friendly shorthand aliases mapping to canonical registry keys.
 _ALIAS_MAP: Dict[str, str] = {
-    "v1": "v1-0.8b-w4w8",
-    "scry-v1": "v1-0.8b-w4w8",
-    "scry-v1-0.8b": "v1-0.8b",
-    "scry-v1-0.8b-w4w8": "v1-0.8b-w4w8",
     "v2": "v2-0.8b",
     "v2-w4w8": "v2-4b-w4w8",
     "v2-4b-int4": "v2-4b-w4w8",
@@ -131,7 +109,7 @@ def register_model(spec: ModelSpec) -> None:
 
 
 def list_models(version: Optional[str] = None) -> List[ModelSpec]:
-    """List registered pretrained Scry v1/v2 model presets (optionally filtered by `'v1'` or `'v2'`)."""
+    """List registered pretrained Scry v2/v2.1 model presets (optionally filtered by `'v2'` or `'v2.1'`)."""
     specs = list(MODEL_REGISTRY.values())
     if version is not None:
         v = str(version).lower()
@@ -176,16 +154,17 @@ def download_model(
     token: Optional[str | bool] = None,
     local_files_only: Optional[bool] = None,
 ) -> Path:
-    """Download a Scry v1 or v2 checkpoint from HuggingFace Hub by preset alias or repo ID.
+    """Download a Scry v2 or v2.1 checkpoint from HuggingFace Hub by preset alias or repo ID.
 
     Passing a HuggingFace `token` (or setting `HF_TOKEN`) enables higher Hub download rate limits.
 
     Examples:
-        >>> ckpt = download_model("v1-0.8b-w4w8")
-        >>> ckpt = download_model("v2-0.8b")
-        >>> ckpt = download_model("v2-4b")
+        >>> ckpt = download_model("v2.1-4b")
+        >>> ckpt = download_model("v2.1-0.8b")
         >>> ckpt = download_model("v2-4b-w4w8")
-        >>> ckpt = download_model("repne/Scry2-4B-W4W8", token="hf_...")
+        >>> ckpt = download_model("v2-4b")
+        >>> ckpt = download_model("v2-0.8b")
+        >>> ckpt = download_model("repne/Scry2.1-4B", token="hf_...")
     """
     spec = get_model_spec(model_or_repo)
     repo_id = spec.repo_id if spec is not None else str(model_or_repo)
@@ -220,8 +199,8 @@ def resolve_checkpoint_path(
 
     Resolution order:
       1. Existing local directory containing `scry_config.json` (or `final/scry_config.json`).
-      2. Registered preset alias (`"v1-0.8b"`, `"v1-0.8b-w4w8"`, `"v2-0.8b"`, `"v2-4b"`, `"v2-4b-w4w8"`).
-      3. HuggingFace Hub repo ID (e.g. `"repne/Scry2-4B-W4W8"`, `"repne/Scry2-4B"`, `"repne/scry-0.8b-omni-w4w8"`).
+      2. Registered preset alias (`"v2.1-4b"`, `"v2.1-0.8b"`, `"v2-4b-w4w8"`, `"v2-4b"`, `"v2-0.8b"`).
+      3. HuggingFace Hub repo ID (e.g. `"repne/Scry2.1-4B"`, `"repne/Scry2-4B-W4W8"`, `"repne/Scry2-4B"`).
     """
     p = Path(path_or_model).expanduser()
     if p.exists():

@@ -1,4 +1,4 @@
-"""Multi-permutation symmetric ensemble wrapper for Scry v1 & v2."""
+"""Multi-permutation symmetric ensemble wrapper for Scry v2 & v2.1."""
 
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ def generate_deterministic_permutations(k: int, k_ens: int, seed: int = 42) -> L
 
 
 class ScryEnsemble:
-    """Multi-permutation ensemble wrapper around any `ScryModel` or `ScryRouter` (v1 or v2)."""
+    """Multi-permutation ensemble wrapper around any `ScryModel` or `ScryRouter` (v2 / v2.1)."""
 
     def __init__(
         self,
@@ -105,7 +105,7 @@ class ScryEnsemble:
 
     @property
     def version(self) -> str:
-        return str(getattr(self.model, "version", "v1"))
+        return str(getattr(self.model, "version", "v2"))
 
     @property
     def config(self) -> Any:
@@ -203,7 +203,6 @@ class ScryEnsemble:
         use_compiled: bool = False,
         ada_cfg: Optional[Dict[str, Any]] = None,
         glr_cfg: Optional[Dict[str, Any]] = None,
-        bidir_ensemble: Optional[bool] = None,
         k_ens: Optional[int] = None,
         cand_bi_use_flex: Optional[bool] = None,
         decode_spans: bool = True,
@@ -211,7 +210,7 @@ class ScryEnsemble:
         calibration_profile: Optional[str] = None,
         set_card_bias: Optional[Sequence[float]] = None,
     ) -> Dict[str, Any]:
-        del use_compiled, bidir_ensemble
+        del use_compiled
         self.model.eval()
         eff_cal_profile, eff_card_bias, cal = self._resolve_cal(
             calibration_profile=calibration_profile,
@@ -274,7 +273,6 @@ class ScryEnsemble:
                         bm25=bm25,
                         ada_cfg=ada_cfg,
                         glr_cfg=glr_cfg,
-                        bidir_ensemble=False,
                         cand_bi_use_flex=eff_flex,
                         decode_spans=decode_spans,
                         bridge_anchor_mode=bridge_anchor_mode,

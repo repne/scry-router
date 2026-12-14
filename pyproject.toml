@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "scry-router"
 version = "2.0.0"
-description = "Self-contained production zero-decode prefill router for multi-hop retrieval (Scry v1 & v2)"
+description = "Self-contained production zero-decode prefill router for multi-hop retrieval (Scry v2 & v2.1)"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Antonio Fiumano", email = "antof@outlook.com" }]

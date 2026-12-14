@@ -1,4 +1,4 @@
-"""Tests for ScryRouter across Scry v1, Scry v2, and layer-truncated / head-chopped variants."""
+"""Tests for ScryRouter across Scry v2 / v2.1 and layer-truncated / head-chopped variants."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from scry_router import RouteResult, ScryRouter
+from scry_router import RouteResult, ScryConfig, ScryRouter
 from tests.conftest import (
     make_sample_candidates,
     make_tiny_scry_model,
@@ -15,11 +15,11 @@ from tests.conftest import (
 )
 
 
-@pytest.mark.parametrize("version", ["v1", "v2"])
-def test_router_fast_and_order_invariant_modes(version: str) -> None:
-    model = make_tiny_scry_model(version=version, seed=21)
+@pytest.mark.parametrize("use_set_head", [True, False])
+def test_router_fast_mode_and_removed_v1_modes_rejected(use_set_head: bool) -> None:
+    model = make_tiny_scry_model(use_set_head=use_set_head, seed=21)
     router = ScryRouter.from_model(model, mode="fast")
-    assert router.version == version
+    assert router.version == "v2"
 
     cands = make_sample_candidates(10)
     q = "Where was the director of Inception born?"
@@ -28,29 +28,28 @@ def test_router_fast_and_order_invariant_modes(version: str) -> None:
     assert isinstance(out_fast, RouteResult)
     assert out_fast.selected_indices == out_fast["selected_indices"]
     assert out_fast.selected_texts == out_fast["selected_texts"]
-    assert out_fast.version == version
+    assert out_fast.version == "v2"
     assert out_fast.stop_search is False
     assert len(out_fast.scores) == 10
     assert len(out_fast.probs) == 10
 
-    if version == "v1":
-        assert out_fast.selection_policy == "head1a_dynamic"
-        assert not router.has_set_head
-    else:
+    if use_set_head:
         assert out_fast.selection_policy == "head1b_f1"
         assert router.has_set_head
         assert len(out_fast["top8_indices"]) == 8
+    else:
+        assert out_fast.selection_policy == "head1a_dynamic"
+        assert not router.has_set_head
 
-    out_fwd = router.route(q, cands, mode="order_invariant")
-    out_rev = router.route(q, list(reversed(cands)), mode="order_invariant")
-    rev_aligned = list(reversed(out_rev.scores))
-    for sf, sr in zip(out_fwd.scores, rev_aligned):
-        assert abs(sf - sr) < 1e-4
-    assert abs(out_fwd.suff_logit - out_rev.suff_logit) < 1e-4
+    # Removed v1 modes are rejected cleanly
+    with pytest.raises(ValueError, match="mode"):
+        router.route(q, cands, mode="order_invariant")
+    with pytest.raises(ValueError, match="order_mode"):
+        ScryConfig.from_dict({"order_mode": "query_prefix_repeat"})
 
 
 def test_v2_selection_policies_and_operating_points() -> None:
-    model = make_tiny_scry_model(version="v2", seed=31)
+    model = make_tiny_scry_model(use_set_head=True, seed=31)
     router = ScryRouter.from_model(model)
     cands = make_sample_candidates(10)
     q = "Where was the director of Inception born?"
@@ -68,14 +67,14 @@ def test_v2_selection_policies_and_operating_points() -> None:
     res_bayes = router.route(q, cands, operating_point="bayes_prior_pi025")
     assert res_bayes.p_sufficient_operating < res_bayes.p_sufficient
 
-    v1_router = ScryRouter.from_model(make_tiny_scry_model(version="v1", seed=31))
-    with pytest.raises(ValueError, match="Scry v2"):
-        v1_router.route(q, cands, selection_policy="head1b_f1")
+    chopped_router = ScryRouter.from_model(make_tiny_scry_model(use_set_head=False, seed=31))
+    with pytest.raises(ValueError, match="LinkSetHead"):
+        chopped_router.route(q, cands, selection_policy="head1b_f1")
 
 
-@pytest.mark.parametrize("version", ["v1", "v2"])
-def test_route_batch_matches_single_pool_route_fp32(version: str) -> None:
-    model = make_tiny_scry_model(version=version, seed=41)
+@pytest.mark.parametrize("use_set_head", [True, False])
+def test_route_batch_matches_single_pool_route_fp32(use_set_head: bool) -> None:
+    model = make_tiny_scry_model(use_set_head=use_set_head, seed=41)
     router = ScryRouter.from_model(model)
 
     qs = [
@@ -100,15 +99,15 @@ def test_route_batch_matches_single_pool_route_fp32(version: str) -> None:
         assert abs(s.suff_logit - b.suff_logit) < 1e-4
 
 
-@pytest.mark.parametrize("version", ["v1", "v2"])
-def test_bf16_checkpoint_reload_and_layer_truncation(version: str, tmp_path: Path) -> None:
-    model = make_tiny_scry_model(version=version, num_hidden_layers=12, seed=55)
+@pytest.mark.parametrize("use_set_head", [True, False])
+def test_bf16_checkpoint_reload_and_layer_truncation(use_set_head: bool, tmp_path: Path) -> None:
+    model = make_tiny_scry_model(use_set_head=use_set_head, num_hidden_layers=12, seed=55)
     router = ScryRouter.from_model(model)
     cands = make_sample_candidates(9)
     q = "Where was the director of Inception born?"
     out_before = router.route(q, cands)
 
-    ckpt_dir = write_test_bf16_checkpoint(model, tmp_path / f"ckpt_{version}")
+    ckpt_dir = write_test_bf16_checkpoint(model, tmp_path / f"ckpt_sh_{int(use_set_head)}")
     reloaded = ScryRouter.from_pretrained(
         ckpt_dir,
         quantization="auto",
@@ -116,7 +115,7 @@ def test_bf16_checkpoint_reload_and_layer_truncation(version: str, tmp_path: Pat
         tokenizer=model.tokenizer,
         local_files_only=True,
     )
-    assert reloaded.version == version
+    assert reloaded.version == "v2"
     assert reloaded.num_layers == 12
     out_after = reloaded.route(q, cands)
     torch.testing.assert_close(
@@ -137,8 +136,8 @@ def test_bf16_checkpoint_reload_and_layer_truncation(version: str, tmp_path: Pat
     out_trunc = trunc.route(q, cands)
     assert len(out_trunc.scores) == 9 and len(out_trunc.selected_indices) >= 1
 
-    # Also test chopping Head 1B on v2 (Head-1A-only truncated mode)
-    if version == "v2":
+    # Also test chopping Head 1B on full v2 (Head-1A-only truncated mode)
+    if use_set_head:
         trunc_h1a = ScryRouter.from_pretrained(
             ckpt_dir,
             quantization="auto",
@@ -157,7 +156,7 @@ def test_bf16_checkpoint_reload_and_layer_truncation(version: str, tmp_path: Pat
 def test_router_thread_safe_and_non_mutating_flex() -> None:
     from concurrent.futures import ThreadPoolExecutor
 
-    model = make_tiny_scry_model(version="v2", seed=63)
+    model = make_tiny_scry_model(use_set_head=True, seed=63)
     router = ScryRouter.from_model(model)
     assert router.config.cand_bi_use_flex is False
 
@@ -188,7 +187,7 @@ def test_router_thread_safe_and_non_mutating_flex() -> None:
 
 
 def test_cpu_default_dtype_and_truncation_guardrails(tmp_path: Path) -> None:
-    model_v2 = make_tiny_scry_model(version="v2", num_hidden_layers=12, seed=79)
+    model_v2 = make_tiny_scry_model(use_set_head=True, num_hidden_layers=12, seed=79)
     ckpt_dir = write_test_bf16_checkpoint(model_v2, tmp_path / "ckpt_v2_guard")
 
     # Default dtype=None on CPU selects float32 automatically
@@ -235,9 +234,9 @@ def test_cpu_default_dtype_and_truncation_guardrails(tmp_path: Path) -> None:
     assert len(res.scores) == 6
 
 
-@pytest.mark.parametrize("version", ["v1", "v2"])
-def test_empty_candidate_pools_single_and_batched(version: str) -> None:
-    model = make_tiny_scry_model(version=version, seed=83)
+@pytest.mark.parametrize("use_set_head", [True, False])
+def test_empty_candidate_pools_single_and_batched(use_set_head: bool) -> None:
+    model = make_tiny_scry_model(use_set_head=use_set_head, seed=83)
     router = ScryRouter.from_model(model)
     cands = make_sample_candidates(6)
 
@@ -275,9 +274,9 @@ def test_empty_candidate_pools_single_and_batched(version: str) -> None:
     )
 
 
-@pytest.mark.parametrize("version", ["v1", "v2"])
-def test_return_token_scores_without_decode_spans_and_whitespace_cands(version: str) -> None:
-    model = make_tiny_scry_model(version=version, seed=85)
+@pytest.mark.parametrize("use_set_head", [True, False])
+def test_return_token_scores_without_decode_spans_and_whitespace_cands(use_set_head: bool) -> None:
+    model = make_tiny_scry_model(use_set_head=use_set_head, seed=85)
     router = ScryRouter.from_model(model)
     cands = make_sample_candidates(5)
 
@@ -306,13 +305,13 @@ def test_return_token_scores_without_decode_spans_and_whitespace_cands(version: 
 def test_missing_set_head_raises_and_validation_guardrails(tmp_path: Path) -> None:
     from scry_router import compute_bayes_prior_prob
 
-    model_v1 = make_tiny_scry_model(version="v1", num_hidden_layers=12, seed=87)
-    ckpt_v1 = write_test_bf16_checkpoint(model_v1, tmp_path / "ckpt_v1_no_set")
+    model_no_set = make_tiny_scry_model(use_set_head=False, num_hidden_layers=12, seed=87)
+    ckpt_no_set = write_test_bf16_checkpoint(model_no_set, tmp_path / "ckpt_no_set")
     with pytest.raises(FileNotFoundError, match="scry_set_head.pt"):
         ScryRouter.from_pretrained(
-            ckpt_v1,
+            ckpt_no_set,
             device="cpu",
-            tokenizer=model_v1.tokenizer,
+            tokenizer=model_no_set.tokenizer,
             local_files_only=True,
             use_set_head=True,
         )
@@ -327,7 +326,7 @@ def test_missing_set_head_raises_and_validation_guardrails(tmp_path: Path) -> No
     p_ext = compute_bayes_prior_prob(1e-6, pi_live=1e-9, pi_cal=1.0 - 1e-9)
     assert 0.0 <= p_ext <= 1.0
 
-    router = ScryRouter.from_model(model_v1)
+    router = ScryRouter.from_model(model_no_set)
     with pytest.raises(ValueError, match="top_k"):
         router.route("q", make_sample_candidates(4), selection_policy="top_k", top_k=0)
 
@@ -336,7 +335,7 @@ def test_single_and_mixed_hop_calibration_profiles_and_card_bias_override() -> N
     from scry_router import ScryEnsemble
     from scry_router.config import MIXED_1HOP_SINGLETON_BIAS_FLOOR, SINGLE_HOP_SINGLETON_BIAS_FLOOR
 
-    model = make_tiny_scry_model(version="v2", seed=101)
+    model = make_tiny_scry_model(use_set_head=True, seed=101)
     # Mimic shipped v2 checkpoint calibration (set_card_bias[0] = -6.0 from multi-hop tune)
     saved_bias = [-6.0, 0.0, 0.76, 6.0]
     with torch.no_grad():

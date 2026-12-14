@@ -1,4 +1,4 @@
-"""Production `ScryRouter` SDK supporting Scry v1, Scry v2, and layer-truncated checkpoints."""
+"""Production `ScryRouter` SDK supporting Scry v2, Scry v2.1, and layer-truncated checkpoints."""
 
 from __future__ import annotations
 
@@ -176,8 +176,8 @@ def _resolve_selected_indices(
 
     if not has_set_head or "set_selected_f1" not in raw:
         raise ValueError(
-            f"selection_policy={eff_policy!r} requires a Scry v2 checkpoint with LinkSetHead "
-            "(use 'auto', 'head1a_dynamic', or 'top_k' for Scry v1 or head-chopped checkpoints)."
+            f"selection_policy={eff_policy!r} requires a Scry v2/v2.1 checkpoint with LinkSetHead "
+            "(use 'auto', 'head1a_dynamic', or 'top_k' for head-chopped use_set_head=False checkpoints)."
         )
 
     if eff_policy == "head1b_f1":
@@ -198,14 +198,14 @@ def _resolve_selected_indices(
 
 
 class ScryRouter:
-    """Production zero-decode prefill router supporting Scry v1, Scry v2, and layer-truncated models.
+    """Production zero-decode prefill router supporting Scry v2, Scry v2.1, and layer-truncated models.
 
     Quickstart:
         >>> from scry_router import ScryRouter
+        >>> router = ScryRouter.from_pretrained("v2.1-4b", device="cuda")      # Unified 1–4h (mixed_1hop + u_1_4)
         >>> router = ScryRouter.from_pretrained("v2-4b-w4w8", device="cuda")   # ~2.48 GiB VRAM
         >>> router = ScryRouter.from_pretrained("v2-4b", device="cuda")        # ~7.85 GiB BF16
         >>> router = ScryRouter.from_pretrained("v2-4b", num_layers=24, device="cuda")  # truncated 24L
-        >>> router = ScryRouter.from_pretrained("v1-0.8b-w4w8", device="cuda") # ~533 MiB VRAM
         >>> out = router.route(question="...", candidates=passages)
     """
 
@@ -250,15 +250,13 @@ class ScryRouter:
         )
         self.quant_meta: Dict[str, Any] = dict(quant_meta or {})
         self.source_dir: Optional[str] = str(source_dir) if source_dir is not None else None
-        self.model.bidir_ensemble = self.mode == "order_invariant"
 
         q_tag = "int4" if self.quantization == "int4" else "bf16"
-        m_tag = "bidir" if self.mode == "order_invariant" else "bs1"
-        self.name: str = f"scry_{self.version}_router_{q_tag}_{m_tag}"
+        self.name: str = f"scry_{self.version}_router_{q_tag}_bs1"
 
     @staticmethod
     def available_models(version: Optional[str] = None) -> List[ModelSpec]:
-        """List registered Scry v1 and v2 HuggingFace Hub model presets."""
+        """List registered Scry v2 and v2.1 HuggingFace Hub model presets."""
         return list_models(version=version)
 
     @staticmethod
@@ -271,7 +269,7 @@ class ScryRouter:
         token: Optional[str | bool] = None,
         local_files_only: Optional[bool] = None,
     ) -> Path:
-        """Download a Scry v1 or v2 checkpoint by preset alias or HuggingFace repo ID."""
+        """Download a Scry v2 or v2.1 checkpoint by preset alias or HuggingFace repo ID."""
         return download_model(
             model_or_repo,
             revision=revision,
@@ -320,15 +318,15 @@ class ScryRouter:
         num_layers: Optional[int] = None,
         use_set_head: Optional[bool] = None,
     ) -> "ScryRouter":
-        """Load a Scry v1, v2, v2.1, or layer-truncated router from a directory, preset alias, or HF repo ID.
+        """Load a Scry v2, v2.1, or layer-truncated router from a directory, preset alias, or HF repo ID.
 
         Args:
             path_or_model: Preset alias (`"v2.1-4b"`, `"v2.1-0.8b"`, `"v2-4b-w4w8"`, `"v2-4b"`,
-                `"v2-0.8b"`, `"v1-0.8b-w4w8"`), HF repo ID, or local directory.
+                `"v2-0.8b"`), HF repo ID, or local directory.
             calibration_profile: Runtime multi-head calibration profile (`"default"`,
                 `"mixed_1hop"`, or `"single_hop"`). When `None`, uses the registered preset's
                 `default_calibration_profile` (`"mixed_1hop"` for `v2.1-*` presets; `"default"`
-                for all v1/v2 presets and local directories). Under `"mixed_1hop"` / `"single_hop"`,
+                for v2 presets and local directories). Under `"mixed_1hop"` / `"single_hop"`,
                 resolves overrides across Heads 1A, 1B (including `set_decode_utility`), and 2 in
                 strict 3-tier priority without mutating checkpoint weights.
             set_card_bias: Optional explicit 4-float override for Head-1B `set_card_bias`.
@@ -406,7 +404,7 @@ class ScryRouter:
         if eff_quant == "int4":
             raise ValueError(
                 f"{cdir} is a BF16 checkpoint (no packed W4/W8 weights found); "
-                "load a published W4/W8 checkpoint (e.g. 'v2-4b-w4w8' or 'v1-0.8b-w4w8') or pass quantization='auto'."
+                "load a published W4/W8 checkpoint (e.g. 'v2-4b-w4w8') or pass quantization='auto'."
             )
 
         model = ScryModel.from_checkpoint(
@@ -531,13 +529,10 @@ class ScryRouter:
         if lock is not None:
             with lock:
                 self.mode = str(mode)
-                self.model.bidir_ensemble = self.mode == "order_invariant"
         else:
             self.mode = str(mode)
-            self.model.bidir_ensemble = self.mode == "order_invariant"
         q_tag = "int4" if self.quantization == "int4" else "bf16"
-        m_tag = "bidir" if self.mode == "order_invariant" else "bs1"
-        self.name = f"scry_{self.version}_router_{q_tag}_{m_tag}"
+        self.name = f"scry_{self.version}_router_{q_tag}_bs1"
         return self
 
     def _build_route_result(
@@ -637,14 +632,11 @@ class ScryRouter:
             if (set_card_bias is None and calibration_profile is None)
             else set_card_bias
         )
-        use_bidir = eff_mode == "order_invariant"
-
         cand_texts = [extract_candidate_text(c) for c in candidates]
         raw = self.model.predict_pool(
             question=question,
             candidates=cand_texts,
             bm25=bm25,
-            bidir_ensemble=use_bidir,
             ada_cfg=ada_cfg,
             glr_cfg=glr_cfg,
             cand_bi_use_flex=cand_bi_use_flex,
@@ -708,30 +700,6 @@ class ScryRouter:
             )
         if not questions:
             return []
-
-        if eff_mode == "order_invariant":
-            return [
-                self.route(
-                    q,
-                    cands,
-                    bm25=bm25,
-                    operating_point=operating_point,
-                    mode=eff_mode,
-                    selection_policy=eff_policy,
-                    calibration_profile=eff_cal_profile,
-                    set_card_bias=eff_card_bias,
-                    top_k=top_k,
-                    ada_cfg=ada_cfg,
-                    glr_cfg=glr_cfg,
-                    cand_bi_use_flex=cand_bi_use_flex,
-                    decode_spans=decode_spans,
-                    bridge_anchor_mode=bridge_anchor_mode,
-                    return_token_scores=return_token_scores,
-                    pi_live=pi_live,
-                    pi_cal=pi_cal,
-                )
-                for q, cands in zip(questions, candidates_list)
-            ]
 
         cand_texts_list = [[extract_candidate_text(c) for c in cands] for cands in candidates_list]
         raw_list = self.model.predict_pool_batch(

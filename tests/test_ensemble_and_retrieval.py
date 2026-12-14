@@ -1,4 +1,4 @@
-"""Tests for ScryEnsemble, BM25Index, and MultiHopRetriever (v1 2-round & v2 T-round frontier)."""
+"""Tests for ScryEnsemble, BM25Index, and MultiHopRetriever (global & frontier expansion)."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from scry_router.decoders import extract_cand_frontier_bridge
 from tests.conftest import make_sample_candidates, make_tiny_scry_model
 
 
-@pytest.mark.parametrize("version", ["v1", "v2"])
-def test_ensemble_single_and_batched_parity(version: str) -> None:
-    model = make_tiny_scry_model(version=version, seed=61)
+@pytest.mark.parametrize("use_set_head", [True, False])
+def test_ensemble_single_and_batched_parity(use_set_head: bool) -> None:
+    model = make_tiny_scry_model(use_set_head=use_set_head, seed=61)
     router = ScryRouter.from_model(model)
     ens = ScryEnsemble(router, k_ens=3, seed=42)
 
@@ -21,7 +21,7 @@ def test_ensemble_single_and_batched_parity(version: str) -> None:
     single = ens.predict_pool(q, cands)
     assert single["k_ens"] == 3
     assert len(single["scores"]) == 8
-    if version == "v2":
+    if use_set_head:
         assert len(single["subset_logits_162"]) == 162
 
     batched = ens.predict_pool_batch([q, q], [cands, cands], batch_size=6)
@@ -63,8 +63,8 @@ def test_frontier_bridge_extractor_hard_masks_queried_terms() -> None:
     assert "zorblax" not in span2.lower()
 
 
-@pytest.mark.parametrize("version,rounds", [("v1", 2), ("v2", 3)])
-def test_multihop_retriever_end_to_end(version: str, rounds: int) -> None:
+@pytest.mark.parametrize("strategy,rounds", [("global", 2), ("frontier", 3)])
+def test_multihop_retriever_end_to_end(strategy: str, rounds: int) -> None:
     corpus = [
         "Doc0: Inception is a 2010 science fiction film directed by Christopher Nolan.",
         "Doc1: Christopher Nolan was born in Westminster, London.",
@@ -75,7 +75,7 @@ def test_multihop_retriever_end_to_end(version: str, rounds: int) -> None:
     bm25 = BM25Index(corpus)
     assert bm25.search_text("Inception director", k=3)[0] == 0
 
-    router = ScryRouter.from_model(make_tiny_scry_model(version=version, seed=71))
+    router = ScryRouter.from_model(make_tiny_scry_model(use_set_head=True, seed=71))
     mh = MultiHopRetriever(
         router=router,
         retriever=bm25,
@@ -83,6 +83,7 @@ def test_multihop_retriever_end_to_end(version: str, rounds: int) -> None:
         k_keep=4,
         max_rounds=rounds,
         operating_point="always_escalate",
+        expansion_strategy=strategy,
     )
     res = mh.search("Which sea does the river in the birthplace of the director of Inception flow into?")
     assert res.rounds_executed >= 1
@@ -112,7 +113,7 @@ def test_bm25_index_thread_safe_concurrent_search() -> None:
 
 
 def test_ensemble_empty_pools_and_extreme_suff_logit_no_overflow() -> None:
-    model = make_tiny_scry_model(version="v2", seed=67)
+    model = make_tiny_scry_model(use_set_head=True, seed=67)
     router = ScryRouter.from_model(model)
     ens = ScryEnsemble(router, k_ens=3, seed=42)
     cands = make_sample_candidates(6)
@@ -155,7 +156,7 @@ def test_bm25_and_multihop_edge_cases() -> None:
     )
     assert bm25.search_weighted([("Inception", 3.0), ("Nolan", 2.0)], k=1) == [0]
 
-    router = ScryRouter.from_model(make_tiny_scry_model(version="v1", seed=73))
+    router = ScryRouter.from_model(make_tiny_scry_model(use_set_head=True, seed=73))
     with pytest.raises(ValueError, match="pool_size"):
         MultiHopRetriever(router=router, retriever=bm25, pool_size=0)
     with pytest.raises(ValueError, match="k_keep"):

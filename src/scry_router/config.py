@@ -1,4 +1,4 @@
-"""Configuration dataclasses and runtime constants for Scry v1 & v2."""
+"""Configuration dataclasses and runtime constants for Scry v2 & v2.1."""
 
 from __future__ import annotations
 
@@ -28,15 +28,11 @@ TAIL_IDX_HOP = 1
 TAIL_IDX_SUFF = 2
 TAIL_IDX_SPAN = 3
 
-VALID_ORDER_MODES: Tuple[str, ...] = (
-    "standard",
-    "query_prefix_repeat",
-    "cand_bi_fullattn",
-)
-QUERY_PREFIX_ORDER_MODES: Tuple[str, ...] = ("query_prefix_repeat", "cand_bi_fullattn")
+VALID_ORDER_MODES: Tuple[str, ...] = ("cand_bi_fullattn",)
+QUERY_PREFIX_ORDER_MODES: Tuple[str, ...] = ("cand_bi_fullattn",)
 VALID_BRIDGE_ANCHOR_MODES: Tuple[str, ...] = ("dynamic", "top4")
 
-VALID_ROUTER_MODES: Tuple[str, ...] = ("fast", "order_invariant")
+VALID_ROUTER_MODES: Tuple[str, ...] = ("fast",)
 VALID_QUANTIZATIONS: Tuple[str, ...] = ("auto", "none", "int4")
 VALID_OPERATING_POINTS: Tuple[str, ...] = ("id_tau_stop", "bayes_prior_pi025", "always_escalate")
 VALID_SELECTION_POLICIES: Tuple[str, ...] = (
@@ -359,7 +355,7 @@ def resolve_calibration_profile(
             tau_stop=float(preset["tau_stop"]),
         )
 
-    # Tier 3: legacy floor fallback (custom/truncated/synthetic models or v1 checkpoints).
+    # Tier 3: legacy floor fallback (custom/truncated/synthetic models).
     eff_min_k = 1
     eff_max_k = 1 if prof == "single_hop" else def_max_k
     if explicit_bias is not None:
@@ -415,10 +411,10 @@ def resolve_calibration_overrides(
 
 @dataclass
 class ScryConfig:
-    """Unified inference configuration for Scry v1 and v2 checkpoints (0.8B / 4B / truncated)."""
+    """Unified inference configuration for Scry v2 and v2.1 checkpoints (0.8B / 4B / truncated)."""
 
     model_id: str = "Qwen/Qwen3.5-0.8B"
-    order_mode: str = "query_prefix_repeat"
+    order_mode: str = "cand_bi_fullattn"
     top_m: int = 8
     pool_tau: float = 1.0
     suff_hidden_dim: int = 256
@@ -429,8 +425,7 @@ class ScryConfig:
     sentinel_ids: Tuple[int, ...] = SENTINEL_ID_LIST
     min_dynamic_k: int = 2
     max_dynamic_k: int = 4
-    # Scry v2 extensions (default OFF for v1 compatibility).
-    use_set_head: bool = False
+    use_set_head: bool = True
     set_top_m: int = SET_TOP_M
     set_max_size: int = SET_MAX_SIZE
     set_link_tokens: int = 8
@@ -438,7 +433,7 @@ class ScryConfig:
     set_n_heads: int = 4
     set_n_layers: int = 2
     cand_bi_use_flex: bool = False
-    bridge_anchor_mode: str = "dynamic"
+    bridge_anchor_mode: str = "top4"
 
     def __post_init__(self) -> None:
         if self.order_mode not in VALID_ORDER_MODES:
@@ -454,27 +449,8 @@ class ScryConfig:
 
     @property
     def scry_version(self) -> str:
-        """Return `'v2'` if v2 bidirectional attention or LinkSetHead is enabled, else `'v1'`."""
-        if self.use_set_head or self.order_mode == "cand_bi_fullattn":
-            return "v2"
-        return "v1"
-
-    @classmethod
-    def v1(
-        cls,
-        model_id: str = "Qwen/Qwen3.5-0.8B",
-        order_mode: str = "query_prefix_repeat",
-        **kwargs: Any,
-    ) -> "ScryConfig":
-        """Create a canonical Scry v1 configuration."""
-        defaults: Dict[str, Any] = {
-            "model_id": model_id,
-            "order_mode": order_mode,
-            "use_set_head": False,
-            "bridge_anchor_mode": "dynamic",
-        }
-        defaults.update(kwargs)
-        return cls(**defaults)
+        """Return `'v2'` (all supported checkpoints use Scry v2/v2.1 bidirectional architecture)."""
+        return "v2"
 
     @classmethod
     def v2(
@@ -482,7 +458,7 @@ class ScryConfig:
         model_id: str = "Qwen/Qwen3.5-0.8B",
         **kwargs: Any,
     ) -> "ScryConfig":
-        """Create a canonical Scry v2 configuration (bidirectional FullAttn + Top-8 LinkSetHead)."""
+        """Create a canonical Scry v2 / v2.1 configuration (bidirectional FullAttn + Top-8 LinkSetHead)."""
         defaults: Dict[str, Any] = {
             "model_id": model_id,
             "order_mode": "cand_bi_fullattn",
