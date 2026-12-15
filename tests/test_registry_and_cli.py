@@ -26,7 +26,9 @@ def test_registry_has_scry_v21_checkpoints_only() -> None:
     repos = {s.repo_id for s in all_specs}
     assert repos == {
         "repne/Scry2.1-0.8B",
+        "repne/Scry2.1-0.8B-W4W8",
         "repne/Scry2.1-4B",
+        "repne/Scry2.1-4B-W4W8",
     }
 
     # Removed v1 & v2 presets are not registered
@@ -35,17 +37,29 @@ def test_registry_has_scry_v21_checkpoints_only() -> None:
 
     # Scry v2.1 presets, aliases, and default_calibration_profile == "mixed_1hop"
     spec_21_08 = get_model_spec("v2.1-0.8b")
+    spec_21_08_q = get_model_spec("v2.1-0.8b-w4w8")
     spec_21_4b = get_model_spec("v2.1-4b")
+    spec_21_4b_q = get_model_spec("v2.1-4b-w4w8")
     assert spec_21_08.repo_id == "repne/Scry2.1-0.8B"
     assert spec_21_08.version == "v2.1"
     assert spec_21_08.size == "0.8B"
     assert spec_21_08.quantization == "none"
     assert spec_21_08.default_calibration_profile == "mixed_1hop"
+    assert spec_21_08_q.repo_id == "repne/Scry2.1-0.8B-W4W8"
+    assert spec_21_08_q.version == "v2.1"
+    assert spec_21_08_q.size == "0.8B"
+    assert spec_21_08_q.quantization == "int4"
+    assert spec_21_08_q.default_calibration_profile == "mixed_1hop"
     assert spec_21_4b.repo_id == "repne/Scry2.1-4B"
     assert spec_21_4b.version == "v2.1"
     assert spec_21_4b.size == "4B"
     assert spec_21_4b.quantization == "none"
     assert spec_21_4b.default_calibration_profile == "mixed_1hop"
+    assert spec_21_4b_q.repo_id == "repne/Scry2.1-4B-W4W8"
+    assert spec_21_4b_q.version == "v2.1"
+    assert spec_21_4b_q.size == "4B"
+    assert spec_21_4b_q.quantization == "int4"
+    assert spec_21_4b_q.default_calibration_profile == "mixed_1hop"
     for alias in (
         "0.8b",
         "v2.1",
@@ -57,6 +71,17 @@ def test_registry_has_scry_v21_checkpoints_only() -> None:
     ):
         assert get_model_spec(alias) == spec_21_08
     for alias in (
+        "0.8b-w4w8",
+        "0.8b-int4",
+        "v2.1-w4w8",
+        "v2.1-0.8b-int4",
+        "scry2.1-0.8b-w4w8",
+        "scry-v2.1-0.8b-w4w8",
+        "Scry2.1-0.8B-W4W8",
+        "repne/Scry2.1-0.8B-W4W8",
+    ):
+        assert get_model_spec(alias) == spec_21_08_q
+    for alias in (
         "4b",
         "scry2.1-4b",
         "scry-v2.1-4b",
@@ -64,9 +89,24 @@ def test_registry_has_scry_v21_checkpoints_only() -> None:
         "repne/Scry2.1-4B",
     ):
         assert get_model_spec(alias) == spec_21_4b
+    for alias in (
+        "4b-w4w8",
+        "4b-int4",
+        "v2.1-4b-int4",
+        "scry2.1-4b-w4w8",
+        "scry-v2.1-4b-w4w8",
+        "Scry2.1-4B-W4W8",
+        "repne/Scry2.1-4B-W4W8",
+    ):
+        assert get_model_spec(alias) == spec_21_4b_q
 
-    assert len(list_models(version="v2.1")) == 2
-    assert set(MODEL_REGISTRY.keys()) == {"v2.1-0.8b", "v2.1-4b"}
+    assert len(list_models(version="v2.1")) == 4
+    assert set(MODEL_REGISTRY.keys()) == {
+        "v2.1-0.8b",
+        "v2.1-0.8b-w4w8",
+        "v2.1-4b",
+        "v2.1-4b-w4w8",
+    }
 
 
 def test_resolve_checkpoint_downloads_via_hub_and_handles_final_subdir(
@@ -97,6 +137,14 @@ def test_resolve_checkpoint_downloads_via_hub_and_handles_final_subdir(
     assert resolved_21_08 == parent_dir / "final"
     assert calls[-1]["repo_id"] == "repne/Scry2.1-0.8B"
 
+    resolved_21_08_q = resolve_checkpoint_path("v2.1-0.8b-w4w8", token="hf_test_token")
+    assert resolved_21_08_q == parent_dir / "final"
+    assert calls[-1]["repo_id"] == "repne/Scry2.1-0.8B-W4W8"
+
+    resolved_21_4b_q = resolve_checkpoint_path("v2.1-4b-w4w8", token="hf_test_token")
+    assert resolved_21_4b_q == parent_dir / "final"
+    assert calls[-1]["repo_id"] == "repne/Scry2.1-4B-W4W8"
+
     resolved_repo = resolve_checkpoint_path("repne/Scry2.1-0.8B", revision="main")
     assert resolved_repo == parent_dir / "final"
     assert calls[-1]["repo_id"] == "repne/Scry2.1-0.8B"
@@ -126,14 +174,20 @@ def test_cli_models_and_info(tmp_path: Path, capsys) -> None:
     rc = cli.main(["models", "--json"])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert len(out) == 2
+    assert len(out) == 4
     assert {row["repo_id"] for row in out} == {
         "repne/Scry2.1-0.8B",
+        "repne/Scry2.1-0.8B-W4W8",
         "repne/Scry2.1-4B",
+        "repne/Scry2.1-4B-W4W8",
     }
     by_alias = {row["alias"]: row for row in out}
     assert by_alias["v2.1-4b"]["default_calibration_profile"] == "mixed_1hop"
+    assert by_alias["v2.1-4b-w4w8"]["default_calibration_profile"] == "mixed_1hop"
+    assert by_alias["v2.1-4b-w4w8"]["quantization"] == "int4"
     assert by_alias["v2.1-0.8b"]["default_calibration_profile"] == "mixed_1hop"
+    assert by_alias["v2.1-0.8b-w4w8"]["default_calibration_profile"] == "mixed_1hop"
+    assert by_alias["v2.1-0.8b-w4w8"]["quantization"] == "int4"
 
     model = make_tiny_scry_model(use_set_head=True, num_hidden_layers=12, seed=91)
     ckpt_dir = write_test_bf16_checkpoint(model, tmp_path / "cli_v21_ckpt")

@@ -15,7 +15,7 @@ Instead of autoregressively generating reasoning chains, relevance labels, or fo
 3. **Zero-Decode Bridge Extraction for Next-Hop Search (Head 3):**
    - Extracts missing bridge entities/terms directly from prefill attention using `AdaSparse` (top-K IDF-weighted sparse terms) and a 2-state `GLR-Viterbi` span decoder—with per-anchor frontier tracking and hard `0.0×` masking of previously queried terms so multi-round (`2–3` round) searches advance along the chain rather than re-querying earlier hops.
 
-It ships as BF16 (`Scry2.1-0.8B` `~1.5 GiB`, `Scry2.1-4B` `~7.85 GiB`), supports packed mixed `W4/W8` GPTQ checkpoints (`scry_int4_asym_v1`) and dynamic top-layer truncation (`num_layers=24`), and runs on GPU (`SDPA` / leaf-compiled `flex_attention` for long pools) or self-hosted laptop CPU.
+It ships as BF16 (`Scry2.1-0.8B` `~1.5 GiB`, `Scry2.1-4B` `~7.85 GiB`) and packed mixed `W4/W8` GPTQ (`Scry2.1-0.8B-W4W8` `~0.50 GiB` VRAM / `0.49 GiB` disk, `<= 0.80 pp` max dev drop; `Scry2.1-4B-W4W8` `~2.48 GiB` VRAM / `2.41 GiB` disk, `<= 0.50 pp` 12-metric parity PASS), supports dynamic top-layer truncation (`num_layers=24`), and runs on GPU (`SDPA` / leaf-compiled `flex_attention` for long pools) or self-hosted laptop CPU.
 
 **Key One-Shot Sealed Metrics (`v21_sealed_eval`, `N = 4,702`, 3-seed means, `7/8` confirmatory PASS):**
 - **Sealed Multi-Hop (`N = 1,000`, `d = 20`, H8 PASS):** `Scry2.1-4B` reaches **`91.9%`** unknown-`k` Exact-Set (`99.5%` `2Wiki` `k=gold`, `92.3%` `HotpotQA` `k=gold`); `Scry2.1-0.8B` reaches **`84.8%`** Exact-Set (`99.1%` `2Wiki`, `88.7%` `HotpotQA`).

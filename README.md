@@ -2,6 +2,8 @@
 
 **Zero-Decode Prefill 1–4 Hop Retrieval Router (Scry v2.1)**
 
+[Scry 2 Paper & Reproduction](https://github.com/repne/scry-2-paper) · [Scry 1 Paper & Reproduction](https://github.com/repne/scry-paper)
+
 ![Scry v2.1 One-Shot Sealed Results](docs/assets/scry_v21_sealed_landscape.png)
 
 `scry-router` is a self-contained production Python package for running **Scry v2.1** checkpoints (`0.8B` and `4B`, BF16 and packed mixed `W4/W8` GPTQ) ahead of any local LLM or commercial API with **zero generated tokens per pass**.
@@ -29,10 +31,12 @@ pip install -e ".[fast-kernels]"
 
 ## Checkpoints (Scry v2.1)
 
-| Alias | Size | Format | VRAM / Resident | Solo `d=20` (`NQ`) / `d=100` (`~30K+ tok`) | Default Profile | Hugging Face Repo | Architecture |
+| Alias | Size | Format | VRAM / Resident | Solo `d=20` / `d=100` (`~30K+ tok`) | Default Profile | Hugging Face Repo | Architecture |
 | :--- | :---: | :--- | :---: | :---: | :---: | :--- | :--- |
 | `v2.1-4b` (`4b`) | 4B | BF16 | ~7.85 GiB | 84 ms / 1,487 ms | `mixed_1hop` (`u_1_4`) | `repne/Scry2.1-4B` | Unified 1–4 Hop: Bidirectional FullAttn (128 heads) + `LinkSetHead` + `u_1_4` |
+| `v2.1-4b-w4w8` (`4b-w4w8`) | 4B | Mixed W4/W8 GPTQ | ~2.48 GiB (`2.41 GiB` disk) | ~114 ms / — | `mixed_1hop` (`u_1_4`) | `repne/Scry2.1-4B-W4W8` | Unified 1–4 Hop (`3.26×` compression vs BF16, **`<=0.50 pp` 12-metric dev parity PASS**) |
 | `v2.1-0.8b` (`v2.1`, `0.8b`) | 0.8B | BF16 | ~1.5 GiB | 30 ms / 511 ms | `mixed_1hop` (`u_1_4`) | `repne/Scry2.1-0.8B` | Unified 1–4 Hop: Bidirectional FullAttn (48 heads) + `LinkSetHead` + `u_1_4` |
+| `v2.1-0.8b-w4w8` (`0.8b-w4w8`, `v2.1-w4w8`) | 0.8B | Mixed W4/W8 GPTQ | ~0.50 GiB (`0.49 GiB` disk) | ~34 ms / — | `mixed_1hop` (`u_1_4`) | `repne/Scry2.1-0.8B-W4W8` | Unified 1–4 Hop (`2.87×` compression vs BF16, `<=0.80 pp` max dev drop; `+0.40 pp` Mixed EM) |
 
 > **Packed `W4/W8` quantization:** `ScryRouter.from_pretrained(..., quantization="auto")` natively supports packed `scry_int4_asym_v1` mixed W4/W8 checkpoints (`PackedInt4Linear`, `PackedInt8Linear`, `PackedInt4Embedding`) on CUDA and CPU with zero external quantization dependencies.
 >
@@ -95,10 +99,12 @@ User Query ─► Your Existing Retriever (Elasticsearch / pgvector / Qdrant / .
 | Workload / Constraint | Checkpoint | `selection_policy` | `calibration_profile` | `operating_point` | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Default production unified 1–4 hop RAG (max accuracy)** | `v2.1-4b` | `auto` (`head1b_f1` + `u_1_4`) or `head1b_f2` | `mixed_1hop` *(auto default)* | `id_tau_stop` (mixed 1h/multi-hop) or `always_escalate` | `74.3%` Mixed EM, `91.9%` Multi-Hop Exact-Set, `63.4%` NQ #1, `79.7%` Head 2 Bal-Acc (`84 ms @ d=20`) |
-| **Low-latency / tight-VRAM (~1.5 GiB) unified 1–4 hop RAG** | `v2.1-0.8b` | `auto` (`head1b_f1` + `u_1_4`) or `head1b_f2` | `mixed_1hop` *(auto default)* | `id_tau_stop` or `always_escalate` | `65.8%` Mixed EM, `84.8%` Multi-Hop Exact-Set, `30 ms @ d=20`, `511 ms @ ~30K tok` (`4.0×` faster than `jina-v3.5`) |
-| **Long pools (`d = 50..100`) on CUDA** | `v2.1-4b` or `v2.1-0.8b` | `head1b_f2` (LLM reader) or `head1b_f1` | `mixed_1hop` | `id_tau_stop` or `always_escalate` | Pass `cand_bi_use_flex=True` on CUDA; supports `num_layers=24` on `4B` to trim ~25% VRAM & latency |
-| **Predominantly single-hop QA** | `v2.1-4b` or `v2.1-0.8b` | `auto` (`head1b_f1` + `u_1_4`) | `single_hop` | `id_tau_stop` | Singleton prior + `max_dynamic_k=1` |
-| **High-throughput offline / batch routing** | `v2.1-4b` or `v2.1-0.8b` | `auto` or `head1b_f2` | `mixed_1hop` | `id_tau_stop` | `router.route_batch(..., batch_size=16)` or `mh.search_batch(...)` with active-slot compaction |
+| **4B accuracy on tight VRAM (~2.5 GiB) or laptop self-hosting** | `v2.1-4b-w4w8` | `auto` (`head1b_f1` + `u_1_4`) or `head1b_f2` | `mixed_1hop` *(auto default)* | `id_tau_stop` or `always_escalate` | `2.48 GiB` VRAM / `2.41 GiB` disk (`3.26×` smaller than BF16, `<=0.50 pp` 12-metric parity PASS, `~114 ms @ d=20`) |
+| **Low-latency (~1.5 GiB) unified 1–4 hop RAG** | `v2.1-0.8b` | `auto` (`head1b_f1` + `u_1_4`) or `head1b_f2` | `mixed_1hop` *(auto default)* | `id_tau_stop` or `always_escalate` | `65.8%` Mixed EM, `84.8%` Multi-Hop Exact-Set, `30 ms @ d=20`, `511 ms @ ~30K tok` (`4.0×` faster than `jina-v3.5`) |
+| **Ultra-compact (~500 MiB VRAM) / edge / laptop CPU self-hosting** | `v2.1-0.8b-w4w8` | `auto` (`head1b_f1` + `u_1_4`) or `head1b_f2` | `mixed_1hop` *(auto default)* | `id_tau_stop` or `always_escalate` | `0.50 GiB` VRAM / `0.49 GiB` disk (`2.87×` smaller than BF16, `<=0.80 pp` max dev drop, `~34 ms @ d=20` on GPU) |
+| **Long pools (`d = 50..100`) on CUDA** | `v2.1-4b`, `v2.1-4b-w4w8`, or `v2.1-0.8b` | `head1b_f2` (LLM reader) or `head1b_f1` | `mixed_1hop` | `id_tau_stop` or `always_escalate` | Pass `cand_bi_use_flex=True` on CUDA; supports `num_layers=24` on `4B` to trim ~25% VRAM & latency |
+| **Predominantly single-hop QA** | Any `v2.1-*` checkpoint | `auto` (`head1b_f1` + `u_1_4`) | `single_hop` | `id_tau_stop` | Singleton prior + `max_dynamic_k=1` |
+| **High-throughput offline / batch routing** | Any `v2.1-*` checkpoint | `auto` or `head1b_f2` | `mixed_1hop` | `id_tau_stop` | `router.route_batch(..., batch_size=16)` or `mh.search_batch(...)` with active-slot compaction |
 
 ### When Scry Helps (and When It Doesn't)
 - **Use Scry v2.1 when** traffic spans **single-hop QA and 2–4 hop cross-document retrieval** (QA, schema/table joins, incident triage across logs + deploys, caller → callee → definition code chains), or when you want **1-pass sufficiency gating + zero-decode bridge extraction** without running a separate reranker, query rewriter, and judge LLM.
@@ -119,18 +125,22 @@ from huggingface_hub import snapshot_download
 from scry_router import ScryRouter
 
 # Option A: Built-in preset alias (downloads + caches + loads automatically; activates mixed_1hop + u_1_4)
-router = ScryRouter.from_pretrained("v2.1-4b", device="cuda")      # Scry v2.1 4B (BF16, ~7.85 GiB)
-router = ScryRouter.from_pretrained("v2.1-0.8b", device="cuda")    # Scry v2.1 0.8B (BF16, ~1.5 GiB)
+router = ScryRouter.from_pretrained("v2.1-4b-w4w8", device="cuda")    # Scry v2.1 4B (W4/W8 GPTQ, ~2.48 GiB)
+router = ScryRouter.from_pretrained("v2.1-4b", device="cuda")         # Scry v2.1 4B (BF16, ~7.85 GiB)
+router = ScryRouter.from_pretrained("v2.1-0.8b-w4w8", device="cuda")  # Scry v2.1 0.8B (W4/W8 GPTQ, ~0.50 GiB)
+router = ScryRouter.from_pretrained("v2.1-0.8b", device="cuda")       # Scry v2.1 0.8B (BF16, ~1.5 GiB)
 
 # Option B: Direct Hugging Face repo ID (optional token for faster Hub downloads)
-router = ScryRouter.from_pretrained("repne/Scry2.1-4B", device="cuda", token="hf_...")
+router = ScryRouter.from_pretrained("repne/Scry2.1-4B-W4W8", device="cuda", token="hf_...")
+router = ScryRouter.from_pretrained("repne/Scry2.1-0.8B-W4W8", device="cuda", token="hf_...")
 
 # Option C: Explicit local directory (BF16 or packed W4/W8; auto-detected via quantization="auto")
-ckpt_dir = snapshot_download("repne/Scry2.1-4B")
+ckpt_dir = snapshot_download("repne/Scry2.1-4B-W4W8")
 router = ScryRouter.from_pretrained(ckpt_dir, calibration_profile="mixed_1hop", device="cuda")
 
 # Option D: Layer-truncated / head-chopped variant (e.g. 24L or 28L on 32-layer 4B)
 router = ScryRouter.from_pretrained("v2.1-4b", num_layers=24, device="cuda")
+router = ScryRouter.from_pretrained("v2.1-4b-w4w8", num_layers=24, device="cuda")
 router = ScryRouter.from_pretrained("v2.1-4b", num_layers=24, use_set_head=False, device="cuda")  # Head-1A-only
 ```
 
@@ -138,7 +148,9 @@ router = ScryRouter.from_pretrained("v2.1-4b", num_layers=24, use_set_head=False
 
 ```python
 # Laptop / CPU self-hosting (automatically uses float32 on CPU/MPS):
-router = ScryRouter.from_pretrained("v2.1-0.8b", device="cpu")
+router = ScryRouter.from_pretrained("v2.1-0.8b-w4w8", device="cpu")  # packed W4/W8 0.8B (~0.49 GiB on disk)
+router = ScryRouter.from_pretrained("v2.1-4b-w4w8", device="cpu")    # packed W4/W8 4B (~2.41 GiB on disk)
+router = ScryRouter.from_pretrained("v2.1-0.8b", device="cpu")       # BF16 0.8B (~1.5 GiB on disk)
 ```
 
 > **Concurrency:** `ScryRouter.route()`, `ScryRouter.route_batch()`, and `BM25Index` are thread-safe for concurrent requests (backbone prefill is serialized via an internal re-entrant lock, and `BM25Index` uses per-call score buffers). For maximum multi-core throughput, run one process per worker.
@@ -349,17 +361,19 @@ Upper layers beyond `num_layers` are never allocated on GPU, and `ScryHeads` wei
 scry-router models
 
 # Download a checkpoint (optional --token or HF_TOKEN for higher rate limits)
+scry-router download v2.1-4b-w4w8
 scry-router download v2.1-4b
+scry-router download v2.1-0.8b-w4w8
 scry-router download v2.1-0.8b
 
 # Inspect checkpoint architecture, layer count, quantization & calibration profiles/utilities
-scry-router info v2.1-4b
+scry-router info v2.1-4b-w4w8
 
 # Route passages from JSON stdin or file (v2.1-* defaults to --calibration-profile mixed_1hop + u_1_4)
-scry-router route v2.1-4b --question "..." --candidates-file passages.json
+scry-router route v2.1-4b-w4w8 --question "..." --candidates-file passages.json
+scry-router route v2.1-0.8b-w4w8 --question "..." --candidates-file passages.json
 scry-router route v2.1-0.8b --calibration-profile single_hop --question "..." --candidates-file passages.json
-scry-router route v2.1-4b --num-layers 24 --question "..." --candidates-file passages.json
-scry-router route /path/to/w4w8-checkpoint --calibration-profile mixed_1hop --question "..." --candidates-file passages.json
+scry-router route v2.1-4b-w4w8 --num-layers 24 --question "..." --candidates-file passages.json
 ```
 
 ---
@@ -370,6 +384,11 @@ scry-router route /path/to/w4w8-checkpoint --calibration-profile mixed_1hop --qu
 pip install -e ".[dev]"
 pytest -v
 ```
+
+## Papers
+
+- **Scry 2** (Bidirectional Full-Attention, `LinkSetHead`, & `4B` Scaling): [github.com/repne/scry-2-paper](https://github.com/repne/scry-2-paper)
+- **Scry 1** (Zero-Decode Prefill Multi-Hop Routing): [github.com/repne/scry-paper](https://github.com/repne/scry-paper)
 
 ## License
 

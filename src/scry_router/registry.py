@@ -35,6 +35,16 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         description="Scry v2.1 0.8B Unified 1–4 Hop Router (Bidirectional FullAttn + LinkSetHead + u_1_4, BF16, ~1.5 GiB, 30 ms @ d=20)",
         default_calibration_profile="mixed_1hop",
     ),
+    "v2.1-0.8b-w4w8": ModelSpec(
+        alias="v2.1-0.8b-w4w8",
+        repo_id="repne/Scry2.1-0.8B-W4W8",
+        version="v2.1",
+        size="0.8B",
+        quantization="int4",
+        revision=None,
+        description="Scry v2.1 0.8B Unified 1–4 Hop Router (Mixed W4/W8 GPTQ, ~0.50 GiB VRAM / 0.49 GiB disk, <=0.8 pp BF16 parity, ~34 ms @ d=20)",
+        default_calibration_profile="mixed_1hop",
+    ),
     "v2.1-4b": ModelSpec(
         alias="v2.1-4b",
         repo_id="repne/Scry2.1-4B",
@@ -45,19 +55,40 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         description="Scry v2.1 4B Unified 1–4 Hop Router (Bidirectional FullAttn + LinkSetHead + u_1_4, BF16, ~7.85 GiB, 84 ms @ d=20)",
         default_calibration_profile="mixed_1hop",
     ),
+    "v2.1-4b-w4w8": ModelSpec(
+        alias="v2.1-4b-w4w8",
+        repo_id="repne/Scry2.1-4B-W4W8",
+        version="v2.1",
+        size="4B",
+        quantization="int4",
+        revision=None,
+        description="Scry v2.1 4B Unified 1–4 Hop Router (Mixed W4/W8 GPTQ, ~2.48 GiB VRAM / 2.41 GiB disk, <=0.50 pp 12-metric BF16 parity, ~114 ms @ d=20)",
+        default_calibration_profile="mixed_1hop",
+    ),
 }
 
 # Friendly shorthand aliases mapping to canonical registry keys.
 _ALIAS_MAP: Dict[str, str] = {
     "0.8b": "v2.1-0.8b",
+    "0.8b-w4w8": "v2.1-0.8b-w4w8",
+    "0.8b-int4": "v2.1-0.8b-w4w8",
     "v2.1": "v2.1-0.8b",
+    "v2.1-w4w8": "v2.1-0.8b-w4w8",
+    "v2.1-0.8b-int4": "v2.1-0.8b-w4w8",
     "scry2.1": "v2.1-0.8b",
     "scry-v2.1": "v2.1-0.8b",
     "scry2.1-0.8b": "v2.1-0.8b",
     "scry-v2.1-0.8b": "v2.1-0.8b",
+    "scry2.1-0.8b-w4w8": "v2.1-0.8b-w4w8",
+    "scry-v2.1-0.8b-w4w8": "v2.1-0.8b-w4w8",
     "4b": "v2.1-4b",
+    "4b-w4w8": "v2.1-4b-w4w8",
+    "4b-int4": "v2.1-4b-w4w8",
+    "v2.1-4b-int4": "v2.1-4b-w4w8",
     "scry2.1-4b": "v2.1-4b",
     "scry-v2.1-4b": "v2.1-4b",
+    "scry2.1-4b-w4w8": "v2.1-4b-w4w8",
+    "scry-v2.1-4b-w4w8": "v2.1-4b-w4w8",
 }
 
 
@@ -124,8 +155,10 @@ def download_model(
 
     Examples:
         >>> ckpt = download_model("v2.1-4b")
+        >>> ckpt = download_model("v2.1-4b-w4w8")
         >>> ckpt = download_model("v2.1-0.8b")
-        >>> ckpt = download_model("repne/Scry2.1-4B", token="hf_...")
+        >>> ckpt = download_model("v2.1-0.8b-w4w8")
+        >>> ckpt = download_model("repne/Scry2.1-4B-W4W8", token="hf_...")
     """
     spec = get_model_spec(model_or_repo)
     repo_id = spec.repo_id if spec is not None else str(model_or_repo)
@@ -160,8 +193,8 @@ def resolve_checkpoint_path(
 
     Resolution order:
       1. Existing local directory containing `scry_config.json` (or `final/scry_config.json`).
-      2. Registered preset alias (`"v2.1-4b"`, `"v2.1-0.8b"`).
-      3. HuggingFace Hub repo ID (e.g. `"repne/Scry2.1-4B"`, `"repne/Scry2.1-0.8B"`).
+      2. Registered preset alias (`"v2.1-4b"`, `"v2.1-4b-w4w8"`, `"v2.1-0.8b"`, `"v2.1-0.8b-w4w8"`).
+      3. HuggingFace Hub repo ID (e.g. `"repne/Scry2.1-4B"`, `"repne/Scry2.1-4B-W4W8"`, `"repne/Scry2.1-0.8B-W4W8"`).
     """
     p = Path(path_or_model).expanduser()
     if p.exists():

@@ -202,8 +202,10 @@ class ScryRouter:
 
     Quickstart:
         >>> from scry_router import ScryRouter
-        >>> router = ScryRouter.from_pretrained("v2.1-4b", device="cuda")      # 4B Unified 1–4h (mixed_1hop + u_1_4)
-        >>> router = ScryRouter.from_pretrained("v2.1-0.8b", device="cuda")    # 0.8B Unified 1–4h (mixed_1hop + u_1_4)
+        >>> router = ScryRouter.from_pretrained("v2.1-4b-w4w8", device="cuda")    # 4B W4/W8 (~2.48 GiB)
+        >>> router = ScryRouter.from_pretrained("v2.1-4b", device="cuda")         # 4B BF16 (~7.85 GiB)
+        >>> router = ScryRouter.from_pretrained("v2.1-0.8b-w4w8", device="cuda")  # 0.8B W4/W8 (~0.50 GiB)
+        >>> router = ScryRouter.from_pretrained("v2.1-0.8b", device="cuda")       # 0.8B BF16 (~1.5 GiB)
         >>> router = ScryRouter.from_pretrained("v2.1-4b", num_layers=24, device="cuda")  # truncated 24L
         >>> out = router.route(question="...", candidates=passages)
     """
@@ -320,8 +322,9 @@ class ScryRouter:
         """Load a Scry v2.1, quantized, or layer-truncated router from a directory, preset alias, or HF repo ID.
 
         Args:
-            path_or_model: Preset alias (`"v2.1-4b"`, `"v2.1-0.8b"`, `"4b"`, `"0.8b"`),
-                HF repo ID, or local directory (BF16 or packed W4/W8).
+            path_or_model: Preset alias (`"v2.1-4b"`, `"v2.1-4b-w4w8"`, `"v2.1-0.8b"`,
+                `"v2.1-0.8b-w4w8"`, `"4b"`, `"4b-w4w8"`, `"0.8b"`, `"0.8b-w4w8"`), HF repo ID,
+                or local directory (BF16 or packed W4/W8).
             calibration_profile: Runtime multi-head calibration profile (`"default"`,
                 `"mixed_1hop"`, or `"single_hop"`). When `None`, uses the registered preset's
                 `default_calibration_profile` (`"mixed_1hop"` for `v2.1-*` presets; `"default"`
@@ -403,7 +406,7 @@ class ScryRouter:
         if eff_quant == "int4":
             raise ValueError(
                 f"{cdir} is a BF16 checkpoint (no packed W4/W8 weights found); "
-                "load a packed W4/W8 checkpoint or pass quantization='auto'."
+                "load a published W4/W8 checkpoint (e.g. 'v2.1-4b-w4w8' or 'v2.1-0.8b-w4w8') or pass quantization='auto'."
             )
 
         model = ScryModel.from_checkpoint(

@@ -195,7 +195,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_models.set_defaults(func=_cmd_models)
 
     p_dl = sub.add_parser("download", help="Download a Scry v2.1 checkpoint from HuggingFace Hub.")
-    p_dl.add_argument("model", help="Preset alias (e.g. v2.1-4b, v2.1-0.8b) or HF repo ID.")
+    p_dl.add_argument("model", help="Preset alias (e.g. v2.1-4b-w4w8, v2.1-4b, v2.1-0.8b-w4w8, v2.1-0.8b) or HF repo ID.")
     p_dl.add_argument("--revision", default=None)
     p_dl.add_argument("--cache-dir", default=None)
     p_dl.add_argument("--local-dir", default=None)
