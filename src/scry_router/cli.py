@@ -16,6 +16,7 @@ from scry_router.config import (
     VALID_QUANTIZATIONS,
     VALID_ROUTER_MODES,
     VALID_SELECTION_POLICIES,
+    VALID_SET_DECODE_UTILITIES,
     ScryConfig,
 )
 from scry_router.quantization import is_quantized_checkpoint_dir
@@ -162,6 +163,9 @@ def _cmd_route(args: argparse.Namespace) -> int:
         selection_policy=args.selection_policy,
         calibration_profile=args.calibration_profile,
         set_card_bias=parsed_card_bias,
+        decode_mode=args.decode_mode,
+        utility_lambda=args.utility_lambda,
+        utility_beta=args.utility_beta,
         device=device,
         revision=args.revision,
         token=args.token,
@@ -227,6 +231,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--set-card-bias",
         default=None,
         help="Optional comma-separated 4-float override for Head-1B set_card_bias (e.g. '-0.93,0.0,0.76,6.0').",
+    )
+    p_route.add_argument(
+        "--decode-mode",
+        choices=VALID_SET_DECODE_UTILITIES,
+        default=None,
+        help="Optional Head-1B set decode utility ('bayes_f1', 'u14'/'u_1_4', or 'u_lambda_beta').",
+    )
+    p_route.add_argument(
+        "--utility-lambda",
+        type=float,
+        default=None,
+        help="Exact-match weight lambda in [0, 1] for U_{lambda, beta} (default 0.25).",
+    )
+    p_route.add_argument(
+        "--utility-beta",
+        type=float,
+        default=None,
+        help="Recall weight beta > 0 for U_{lambda, beta} (1.0 = u14, 1.50 = recall-weighted).",
     )
     p_route.add_argument("--operating-point", choices=VALID_OPERATING_POINTS, default="id_tau_stop")
     p_route.add_argument("--top-k", type=int, default=None)

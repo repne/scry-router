@@ -39,6 +39,7 @@ from scry_router.set_head import (
     LinkSetHead,
     SetHeadOutputs,
     load_set_head_state,
+    resolve_utility_params,
 )
 from scry_router.tokens import ScryInputPacker, collate_packed_pools
 
@@ -294,6 +295,9 @@ class ScryModel(nn.Module):
         return_token_scores: bool = False,
         calibration_profile: str = "default",
         set_card_bias: Optional[Sequence[float]] = None,
+        decode_mode: Optional[str] = None,
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Single zero-decode prefill pass returning candidate scores, sufficiency, bridge terms & set outputs."""
         with self._forward_lock:
@@ -310,6 +314,9 @@ class ScryModel(nn.Module):
                 return_token_scores=return_token_scores,
                 calibration_profile=calibration_profile,
                 set_card_bias=set_card_bias,
+                decode_mode=decode_mode,
+                utility_lambda=utility_lambda,
+                utility_beta=utility_beta,
             )
 
     @staticmethod
@@ -317,7 +324,14 @@ class ScryModel(nn.Module):
         return_token_scores: bool = False,
         effective_tau_stop: Optional[float] = None,
         set_decode_utility: str = "bayes_f1",
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
     ) -> Dict[str, Any]:
+        eff_u, eff_lam, eff_beta = resolve_utility_params(
+            utility=set_decode_utility,
+            utility_lambda=utility_lambda,
+            utility_beta=utility_beta,
+        )
         out: Dict[str, Any] = {
             "scores": [],
             "probs": [],
@@ -325,7 +339,9 @@ class ScryModel(nn.Module):
             "p_sufficient": 0.0,
             "suff_logit": -1e4,
             "stop_search": False,
-            "set_decode_utility": str(set_decode_utility),
+            "set_decode_utility": eff_u,
+            "utility_lambda": float(eff_lam),
+            "utility_beta": float(eff_beta),
             "bridge_terms": [],
             "spans": [],
         }
@@ -376,6 +392,9 @@ class ScryModel(nn.Module):
         return_token_scores: bool = False,
         calibration_profile: str = "default",
         set_card_bias: Optional[Sequence[float]] = None,
+        decode_mode: Optional[str] = None,
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
     ) -> Dict[str, Any]:
         eff_anchor_mode = (
             self.config.bridge_anchor_mode if bridge_anchor_mode is None else str(bridge_anchor_mode)
@@ -387,6 +406,11 @@ class ScryModel(nn.Module):
         cal = self.resolve_calibration_profile(
             calibration_profile=calibration_profile,
             set_card_bias=set_card_bias,
+        )
+        eff_util_name, eff_lam, eff_beta = resolve_utility_params(
+            utility=cal.set_decode_utility if decode_mode is None else decode_mode,
+            utility_lambda=utility_lambda,
+            utility_beta=utility_beta,
         )
         eff_tau_stop_val = (
             float(cal.tau_stop)
@@ -400,7 +424,9 @@ class ScryModel(nn.Module):
             return self._empty_pool_result(
                 return_token_scores=return_token_scores,
                 effective_tau_stop=eff_tau_stop_val,
-                set_decode_utility=cal.set_decode_utility,
+                set_decode_utility=eff_util_name,
+                utility_lambda=eff_lam,
+                utility_beta=eff_beta,
             )
 
         packed = self.packer.pack_inference(question, candidates)
@@ -495,7 +521,9 @@ class ScryModel(nn.Module):
             "suff_logit": suff_logit,
             "stop_search": stop_search,
             "effective_tau_stop": tau_stop,
-            "set_decode_utility": cal.set_decode_utility,
+            "set_decode_utility": eff_util_name,
+            "utility_lambda": float(eff_lam),
+            "utility_beta": float(eff_beta),
             "bridge_terms": [],
             "spans": [],
         }
@@ -542,7 +570,14 @@ class ScryModel(nn.Module):
                 }
 
         if self.set_head is not None and set_out is not None:
-            self._attach_set_outputs(out_dict, set_out, row=0, utility=cal.set_decode_utility)
+            self._attach_set_outputs(
+                out_dict,
+                set_out,
+                row=0,
+                utility=eff_util_name,
+                utility_lambda=eff_lam,
+                utility_beta=eff_beta,
+            )
         return out_dict
 
     def _decode_head3_anchors(
@@ -615,9 +650,19 @@ class ScryModel(nn.Module):
         set_out: SetHeadOutputs,
         row: int,
         utility: str = "bayes_f1",
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
     ) -> None:
         assert self.set_head is not None
-        out_dict.update(self.set_head.decode(set_out, row=row, utility=utility))
+        out_dict.update(
+            self.set_head.decode(
+                set_out,
+                row=row,
+                utility=utility,
+                utility_lambda=utility_lambda,
+                utility_beta=utility_beta,
+            )
+        )
         out_dict["subset_logits_162"] = [
             float(x) for x in set_out.subset_logits[row].detach().float().cpu().tolist()
         ]
@@ -638,6 +683,9 @@ class ScryModel(nn.Module):
         return_token_scores: bool = False,
         calibration_profile: str = "default",
         set_card_bias: Optional[Sequence[float]] = None,
+        decode_mode: Optional[str] = None,
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """Length-sorted batched inference across multiple pools, scattered back in caller order."""
         eff_anchor_mode = (
@@ -650,6 +698,11 @@ class ScryModel(nn.Module):
         cal = self.resolve_calibration_profile(
             calibration_profile=calibration_profile,
             set_card_bias=set_card_bias,
+        )
+        eff_util_name, eff_lam, eff_beta = resolve_utility_params(
+            utility=cal.set_decode_utility if decode_mode is None else decode_mode,
+            utility_lambda=utility_lambda,
+            utility_beta=utility_beta,
         )
         n = len(questions)
         if n == 0:
@@ -680,7 +733,9 @@ class ScryModel(nn.Module):
                     results[i] = self._empty_pool_result(
                         return_token_scores=return_token_scores,
                         effective_tau_stop=tau_stop,
-                        set_decode_utility=cal.set_decode_utility,
+                        set_decode_utility=eff_util_name,
+                        utility_lambda=eff_lam,
+                        utility_beta=eff_beta,
                     )
                 else:
                     non_empty_indices.append(i)
@@ -789,7 +844,9 @@ class ScryModel(nn.Module):
                         "suff_logit": suff_logit,
                         "stop_search": stop_search_b,
                         "effective_tau_stop": eff_tau_stop_b,
-                        "set_decode_utility": cal.set_decode_utility,
+                        "set_decode_utility": eff_util_name,
+                        "utility_lambda": float(eff_lam),
+                        "utility_beta": float(eff_beta),
                         "bridge_terms": [],
                         "spans": [],
                     }
@@ -836,7 +893,12 @@ class ScryModel(nn.Module):
 
                     if self.set_head is not None and set_out is not None:
                         self._attach_set_outputs(
-                            out_dict, set_out, row=row_b, utility=cal.set_decode_utility
+                            out_dict,
+                            set_out,
+                            row=row_b,
+                            utility=eff_util_name,
+                            utility_lambda=eff_lam,
+                            utility_beta=eff_beta,
                         )
                     results[orig_i] = out_dict
 

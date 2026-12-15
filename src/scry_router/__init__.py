@@ -6,13 +6,18 @@ from scry_router.calibration import (
     regularized_incomplete_beta,
 )
 from scry_router.config import (
+    DEFAULT_MAX_PINNED_ANCHORS,
+    DEFAULT_UTILITY_BETA,
+    DEFAULT_UTILITY_LAMBDA,
     SENTINEL_ID_LIST,
     SENTINEL_IDS,
     SENTINEL_NAMES,
     VALID_CALIBRATION_PROFILES,
     VALID_OPERATING_POINTS,
     VALID_ORDER_MODES,
+    VALID_POOL_MERGE_STRATEGIES,
     VALID_QUANTIZATIONS,
+    VALID_RETRIEVAL_PRESETS,
     VALID_ROUTER_MODES,
     VALID_SELECTION_POLICIES,
     VALID_SET_DECODE_UTILITIES,
@@ -45,10 +50,14 @@ from scry_router.retrieval import (
     RetrieverProtocol,
     SearchResult,
     SearchRoundTrace,
+    dedup_frontier_queries,
+    merge_round_pool_anchor_rr,
+    normalize_frontier_query,
 )
 from scry_router.router import RouteResult, ScryRouter, compute_bayes_prior_prob
+from scry_router.set_head import compute_u_lambda_beta, resolve_utility_params
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 __all__ = [
     "__version__",
@@ -72,6 +81,9 @@ __all__ = [
     "MultiHopRetriever",
     "SearchResult",
     "SearchRoundTrace",
+    "merge_round_pool_anchor_rr",
+    "normalize_frontier_query",
+    "dedup_frontier_queries",
     # Packed W4/W8 runtime loader
     "QUANT_FORMAT_VERSION",
     "PackedInt4Linear",
@@ -79,15 +91,20 @@ __all__ = [
     "PackedInt4Embedding",
     "load_quantized_checkpoint",
     "compute_module_storage_bytes",
-    # Calibration & statistics
+    # Calibration, set utilities & statistics
     "ResolvedCalibrationProfile",
     "resolve_calibration_profile",
+    "compute_u_lambda_beta",
+    "resolve_utility_params",
     "regularized_incomplete_beta",
     "clopper_pearson_lower_bound",
     "fit_oof_head2_platt_clopper_pearson",
     # Utilities & constants
     "compute_bayes_prior_prob",
     "generate_deterministic_permutations",
+    "DEFAULT_UTILITY_LAMBDA",
+    "DEFAULT_UTILITY_BETA",
+    "DEFAULT_MAX_PINNED_ANCHORS",
     "SENTINEL_NAMES",
     "SENTINEL_IDS",
     "SENTINEL_ID_LIST",
@@ -98,4 +115,6 @@ __all__ = [
     "VALID_SELECTION_POLICIES",
     "VALID_CALIBRATION_PROFILES",
     "VALID_SET_DECODE_UTILITIES",
+    "VALID_RETRIEVAL_PRESETS",
+    "VALID_POOL_MERGE_STRATEGIES",
 ]

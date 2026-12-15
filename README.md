@@ -197,17 +197,19 @@ out = router.route(question, candidates_50, cand_bi_use_flex=True)
 | `"head1a_dynamic"` | Calibrated Head 1A dynamic-$k$ (`tau_sel`, $k \in [1, 4]$ under `mixed_1hop`, $k = 1$ under `single_hop`, $k \in [2, 4]$ under `default`) | Head-chopped `use_set_head=False` checkpoints or Head-1A-only routing |
 | `"top_k"` | Fixed `top_k` passages ranked by Head 1A score | Fixed context budget |
 
-#### Calibration Profiles & Closed-Form `u_1_4` Set Utility
+#### Calibration Profiles & Generalized Recall-Weighted Set Utility (`U_{λ, β}`)
 
 Every Scry v2.1 checkpoint bundles `calibration_profiles.json` (`schema_version = "scry_v21_calibration_profiles_v1"`), automatically loaded onto `ScryModel` and applied without mutating checkpoint weights (thread-safe per request):
 
-- **Closed-form `u_1_4` composite set utility (`0.0 ms` overhead):**
-  - Under `"u_1_4"` (active by default on `v2.1-4b` and `v2.1-0.8b` via `"mixed_1hop"` / `"single_hop"`), `"head1b_f1"` selects $\arg\max_S \sum_{S'} P(S')\,U_{1/4}(S, S')$ where $U_{1/4}(S, S') = 0.25\,\mathbb{I}[S = S'] + 0.75\,\mathrm{F1}(S, S')$. This eliminates Bayes-F1 over-selection on confident 1-hop queries (`k_1h = 1.19`) while keeping `"head1b_f2"`, `"head1b_map"`, and `"head1b_fixed_k"` exact and unchanged.
-  - Under `"default"`, `"head1b_f1"` uses pure `"bayes_f1"` ($\arg\max_S \sum_{S'} P(S')\,\mathrm{F1}(S, S')$) with the checkpoint's native multi-hop buffers.
+- **Generalized closed-form `U_{λ, β}` composite set utility (`0.00 ms` cached overhead):**
+  - Parameterizes $U_{\lambda, \beta}(S, S') = \lambda\,\mathbb{I}[S = S'] + (1 - \lambda)\,\operatorname{F}_\beta(S, S')$ with $\operatorname{F}_\beta(S, S') = \frac{(1 + \beta^2)|S \cap S'|}{\beta^2 |S'| + |S|}$ (cached per `(round(λ, 6), round(β, 6))` on target device).
+  - Setting `(λ = 0.25, β = 1.00)` reproduces `"u14"` / `"u_1_4"` bit-for-bit (`max |Δ| == 0.0`) for exact paper unseal reproducibility, keeping `"head1b_f2"`, `"head1b_map"`, and `"head1b_fixed_k"` exact and unchanged. Single-pass `router.route(...)` stays on `"u14"` (`0.0 pp` 1-hop drift).
+  - Setting `(λ = 0.25, β = 1.50)` (`utility_lambda=0.25, utility_beta=1.50`) weights the Bayes set utility toward recall on 3–4 hop chains while preserving exact `|S*| = 1` singleton decoding when `P(|S| = 1)` dominates. Combined with `Anchor-RR` in `MultiHopRetriever` (`preset="v21_recall_rr"`), this delivers **`+4.50 pp` `3–4h` Exact-Set EM** (`2.5% → 7.0%`, `N = 200`) and **`+3.33 pp` downstream `Qwen3.5-4B` Reader EM** (`20.00% → 23.33%`, `N = 150`) on 3-round open-corpus `musique_dev_tune` `3–4h` (`K = 20`, `BGE-M3`) with frozen `Scry2.1-0.8B` at `0.00 ms` latency overhead (`Anchor-RR` drives the `+4.50 pp` Exact-Set EM jump; intermediate `U_{0.25, 1.50}` adds ever-seen ceiling `+0.5 pp` and Passage F1 `+0.42 pp`).
+  - Under `"default"`, `"head1b_f1"` uses pure `"bayes_f1"` ($\lambda = 0.0, \beta = 1.0$) with the checkpoint's native multi-hop buffers.
 
 | Profile | Heads Calibrated | `set_decode_utility` | `head1a_dynamic` `k` Range | Intended Use |
 | :--- | :--- | :---: | :---: | :--- |
-| `"mixed_1hop"` *(default on `v2.1-*`)* | Full Heads 1A, 1B (`t_set` + `set_card_bias`), & 2 (OOF Clopper-Pearson halting) | `"u_1_4"` | `[1, 4]` | Unified 1–4 hop production traffic |
+| `"mixed_1hop"` *(default on `v2.1-*`)* | Full Heads 1A, 1B (`t_set` + `set_card_bias`), & 2 (OOF Clopper-Pearson halting) | `"u_1_4"` (`U_{0.25, 1.00}`) or `U_{0.25, 1.50}` | `[1, 4]` | Unified 1–4 hop production traffic |
 | `"single_hop"` | Full Heads 1A, 1B (singleton prior), & 2 (OOF Clopper-Pearson halting) | `"u_1_4"` | `[1, 1]` | Predominantly 1-hop QA / single-passage selection |
 | `"default"` | Checkpoint native multi-hop buffers (unchanged) | `"bayes_f1"` | `[2, 4]` | Pure multi-hop parity |
 
@@ -215,16 +217,16 @@ Every Scry v2.1 checkpoint bundles `calibration_profiles.json` (`schema_version 
 from scry_router import ScryRouter
 
 # Automatically loads calibration_profiles.json with calibration_profile="mixed_1hop" + "u_1_4":
-router = ScryRouter.from_pretrained("v2.1-4b", device="cuda")
-out = router.route(question, candidates)
-assert out["set_decode_utility"] == "u_1_4"
+router = ScryRouter.from_pretrained("v2.1-4b-w4w8", device="cuda")
+out = router.route(question, candidates)  # paper u14 (lambda=0.25, beta=1.00; 0.0 pp 1-hop drift)
 
-# Per-request overrides are thread-safe and never mutate checkpoint weights:
+# Optional recall-weighted set decoding U_{0.25, 1.50} (0.00 ms cached overhead; pairs with Anchor-RR in MultiHopRetriever):
+out_recall = router.route(question, candidates, utility_lambda=0.25, utility_beta=1.50)
+
+# Exact paper u14 / per-request profile overrides (thread-safe, never mutates checkpoint weights):
+out_u14 = router.route(question, candidates, decode_mode="u14")
 out_1h = router.route(question, candidates, calibration_profile="single_hop")
 out_mh = router.route(question, candidates, calibration_profile="default")
-
-# Or pass a custom 4-float set_card_bias fitted on your own validation mix:
-out_custom = router.route(question, candidates, set_card_bias=[-2.12, 0.0, 3.20, 16.95])
 ```
 
 ---
@@ -235,11 +237,13 @@ out_custom = router.route(question, candidates, set_card_bias=[-2.12, 0.0, 3.20,
 In open-corpus RAG, the initial top-20 results often contain **Hop 1** (*"Inception was directed by Christopher Nolan"*) but miss **Hop 2** (*"Christopher Nolan was born in Westminster, London"*) because Hop 2 does not share keywords with the original question.
 
 You can either drive round 2 directly inside your own pipeline using `out.stop_search` and `out.bridge_terms` / `out.spans`, or let `MultiHopRetriever` manage the loop for you:
-1. **Round 1:** Fetches `pool_size` initial passages from your retriever and runs `router.route(...)`.
+1. **Round 1:** Fetches `pool_size` initial passages from your retriever and runs `router.route(...)` (defaulting to `preset="v21_recall_rr"` with recall-weighted `U_{0.25, 1.50}` decoding; pass `preset="paper_v21_repro"` for exact `u14` + legacy pool merging).
 2. **Sufficiency Gate:** If `out.stop_search` is `True` (controlled by `operating_point`), returns immediately without firing Round 2.
-3. **Bridge Expansion:** Keeps the top `k_keep` highest-scoring passages and fills the remaining slots with novel hits retrieved using Head 3's extracted bridge terms/spans:
-   - **`expansion_strategy="frontier"` *(default)*:** Tracks which anchor passages and query terms have already been expanded, applies a **hard `0.0×` mask** over previously queried terms (`extract_cand_frontier_bridge`) so Round 3 never re-queries Round 2's bridge entity, and interleaves `Search(Q + bridge)` with focused `Search(bridge)` per unexpanded anchor.
-   - **`expansion_strategy="global"`:** Unsplit global `AdaSparse` terms + top `GLR-Viterbi` span across the selected anchors (useful for single-chain lexical BM25).
+3. **Anchor-Pinned Round-Robin Expansion (`merge_round_pool_anchor_rr`):**
+   - **Anchor Pinning:** Pins Head 1B's selected anchor passages $S_{t-1}^*$ (cumulative $\bigcup_{r < t} S_r^*$ up to `max_pinned_anchors=6`) at the front of Round $t$'s pool so verified earlier hops are never evicted.
+   - **Cross-Round Frontier Query Dedup:** Normalizes (`norm_alnum_v1`) per-anchor Head 3 frontier queries and skips duplicates already issued in earlier rounds.
+   - **Deterministic Round-Robin Fill:** Interleaves rank-1, rank-2, ... novel hits round-robin across each anchor's frontier stream, deduplicating by canonical document ID so one dominant branch cannot crowd out another.
+   - **`expansion_strategy="frontier"` *(default)* vs. `"global"`:** Frontier mode expands per-anchor with hard `0.0×` queried-term masking; `"global"` uses unsplit global `AdaSparse` + `GLR-Viterbi` expansion (useful for single-chain lexical BM25).
 4. **Best-Round Retention (`retain_best_round=True`):** If a later expansion round pulls in noisy distractors that lower sufficiency (`p_sufficient_operating` / `suff_logit`) without triggering `stop_search`, `MultiHopRetriever` retains the highest-sufficiency earlier round's evidence set (`best_round_idx`) instead of overwriting it.
 5. **Active-Slot Batch Compaction (`search_batch`):** For batched multi-round retrieval, `mh.search_batch(questions, batch_size=16)` physically compacts halted queries (`stop_search=True`) out of the active batch after each round so Round `2..T` retriever calls and GPU `route_batch` prefills run strictly on remaining unhalted queries.
 
@@ -270,7 +274,7 @@ class ExistingSearchAdapter:
         return self.docs[int(doc_id)]
 
 
-router = ScryRouter.from_pretrained("v2.1-4b", device="cuda")
+router = ScryRouter.from_pretrained("v2.1-4b-w4w8", device="cuda")
 mh = MultiHopRetriever(
     router=router,
     retriever=ExistingSearchAdapter(client, docs_by_id),
@@ -278,13 +282,20 @@ mh = MultiHopRetriever(
     k_keep=4,
     max_rounds=3,                         # 2 for 2-hop; 3 for 3–4 hop chains
     operating_point="id_tau_stop",        # halt Round-1 sufficient 1-hop queries early
-    selection_policy="auto",              # head1b_f1 with u_1_4
-    expansion_strategy="auto",            # defaults to "frontier"; pass "global" for single-chain lexical BM25
-    max_frontier_anchors=2,
+    selection_policy="auto",              # head1b_f1 decoded via U_{0.25, 1.50}
+    preset="v21_recall_rr",               # default: U_{0.25, 1.50} + Anchor-RR (use "paper_v21_repro" for exact u14 + legacy merge)
+    max_pinned_anchors=6,                 # pin verified S_{t-1}^* anchors at pool front
     retain_best_round=True,               # preserve higher-sufficiency earlier round if expansion degrades pool
 )
 result = mh.search("Which river runs through the birthplace of the director of Inception?")
 print(result.selected_texts, result.best_round_idx)
+
+# Optional round-specific beta (e.g. higher mid-round exploration recall, tighter final round):
+result_sched = mh.search(
+    "Which river runs through the birthplace of the director of Inception?",
+    utility_beta_mid=1.75,
+    utility_beta_final=1.50,
+)
 
 # Batched multi-round search with active-slot compaction (halted 1-hop queries exit after Round 1):
 batch_results = mh.search_batch(questions, batch_size=16)

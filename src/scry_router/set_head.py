@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import itertools
+import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 
-from scry_router.config import SET_MAX_SIZE, SET_TOP_M, VALID_SET_DECODE_UTILITIES
+from scry_router.config import (
+    DEFAULT_UTILITY_BETA,
+    DEFAULT_UTILITY_LAMBDA,
+    SET_MAX_SIZE,
+    SET_TOP_M,
+    VALID_SET_DECODE_UTILITIES,
+)
 
 _NEG = -1.0e4
 
@@ -22,12 +29,66 @@ def enumerate_subsets(m: int = SET_TOP_M, max_size: int = SET_MAX_SIZE) -> List[
     return out
 
 
+def _validate_lambda_beta(utility_lambda: float, utility_beta: float) -> Tuple[float, float]:
+    lam = float(utility_lambda)
+    beta = float(utility_beta)
+    if not math.isfinite(lam) or not (0.0 <= lam <= 1.0):
+        raise ValueError(f"utility_lambda must be finite in [0, 1], got {utility_lambda!r}")
+    if not math.isfinite(beta) or beta <= 0.0:
+        raise ValueError(f"utility_beta must be finite and > 0, got {utility_beta!r}")
+    return lam, beta
+
+
+def compute_u_lambda_beta(
+    pred_set: Sequence[int] | set[int],
+    true_set: Sequence[int] | set[int],
+    utility_lambda: float = DEFAULT_UTILITY_LAMBDA,
+    utility_beta: float = DEFAULT_UTILITY_BETA,
+) -> float:
+    """Compute scalar composite utility `U_{lambda, beta}(S, S') = lambda * I[S == S'] + (1 - lambda) * F_beta(S, S')`.
+
+    Edge cases:
+      - `U_{lambda, beta}(empty, empty) = 1.0`
+      - `U_{lambda, beta}(S, S') = 0.0` when exactly one of `(S, S')` is empty.
+    """
+    lam, beta = _validate_lambda_beta(utility_lambda, utility_beta)
+    s_set = set(pred_set)
+    sp_set = set(true_set)
+    if not s_set and not sp_set:
+        return 1.0
+    if not s_set or not sp_set:
+        return 0.0
+    exact = 1.0 if s_set == sp_set else 0.0
+    inter = float(len(s_set & sp_set))
+    b2 = beta * beta
+    f_beta = (1.0 + b2) * inter / (b2 * float(len(sp_set)) + float(len(s_set)))
+    return float(lam * exact + (1.0 - lam) * f_beta)
+
+
 def _f_beta_matrix(memb: torch.Tensor, beta: float) -> torch.Tensor:
     inter = memb @ memb.t()
     card = memb.sum(dim=1)
     b2 = float(beta) ** 2
     denom = b2 * card.view(1, -1) + card.view(-1, 1)
-    return (1.0 + b2) * inter / denom.clamp(min=1e-9)
+    f_mat = (1.0 + b2) * inter / denom.clamp(min=1e-9)
+    both_empty = (card.view(-1, 1) == 0) & (card.view(1, -1) == 0)
+    one_empty = (card.view(-1, 1) == 0) ^ (card.view(1, -1) == 0)
+    if bool(both_empty.any()) or bool(one_empty.any()):
+        f_mat = torch.where(both_empty, torch.ones_like(f_mat), f_mat)
+        f_mat = torch.where(one_empty, torch.zeros_like(f_mat), f_mat)
+    return f_mat
+
+
+def _u_lambda_beta_matrix(memb: torch.Tensor, utility_lambda: float, utility_beta: float) -> torch.Tensor:
+    lam, beta = _validate_lambda_beta(utility_lambda, utility_beta)
+    n_sub = int(memb.shape[0])
+    f_mat = _f_beta_matrix(memb, beta)
+    if lam == 0.0:
+        return f_mat
+    eye = torch.eye(n_sub, dtype=f_mat.dtype, device=f_mat.device)
+    if lam == 1.0:
+        return eye
+    return lam * eye + (1.0 - lam) * f_mat
 
 
 class SubsetTables(nn.Module):
@@ -69,10 +130,38 @@ class SubsetTables(nn.Module):
         self.register_buffer("f1_matrix", f1_mat, persistent=False)
         self.register_buffer("f2_matrix", _f_beta_matrix(memb, 2.0), persistent=False)
         self.register_buffer("u14_matrix", u14_mat, persistent=False)
+        # Device-aware cache keyed by `(round(lambda, 6), round(beta, 6), device)`.
+        self._utility_cache: Dict[Tuple[float, float, torch.device], torch.Tensor] = {}
 
     @property
     def n_subsets(self) -> int:
         return len(self.subsets)
+
+    def get_utility_matrix(
+        self,
+        utility_lambda: float = DEFAULT_UTILITY_LAMBDA,
+        utility_beta: float = DEFAULT_UTILITY_BETA,
+    ) -> torch.Tensor:
+        """Return cached `[N_sub, N_sub]` `U_{lambda, beta}` matrix on `self.memb.device` (`0.00 ms` cached)."""
+        lam, beta = _validate_lambda_beta(utility_lambda, utility_beta)
+        key_lam = round(lam, 6)
+        key_beta = round(beta, 6)
+        if key_lam == 0.25 and key_beta == 1.0:
+            return self.u14_matrix
+        if key_lam == 0.0 and key_beta == 1.0:
+            return self.f1_matrix
+        if key_lam == 0.0 and key_beta == 2.0:
+            return self.f2_matrix
+        dev = self.memb.device
+        cache_key = (key_lam, key_beta, dev)
+        cached = self._utility_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        mat = _u_lambda_beta_matrix(self.memb, key_lam, key_beta)
+        if len(self._utility_cache) >= 64:
+            del self._utility_cache[next(iter(self._utility_cache))]
+        self._utility_cache[cache_key] = mat
+        return mat
 
 
 @dataclass
@@ -348,6 +437,8 @@ class LinkSetHead(nn.Module):
         out: SetHeadOutputs,
         row: int = 0,
         utility: str = "bayes_f1",
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
     ) -> Dict[str, Any]:
         return decode_from_log_probs(
             log_probs=out.log_probs[row],
@@ -356,6 +447,8 @@ class LinkSetHead(nn.Module):
             slot_valid=out.slot_valid[row],
             tables=self.tables,
             utility=utility,
+            utility_lambda=utility_lambda,
+            utility_beta=utility_beta,
         )
 
 
@@ -375,6 +468,45 @@ def load_set_head_state(
         )
 
 
+def resolve_utility_params(
+    utility: str = "bayes_f1",
+    utility_lambda: Optional[float] = None,
+    utility_beta: Optional[float] = None,
+) -> Tuple[str, float, float]:
+    """Normalize `(utility, utility_lambda, utility_beta)` into canonical `(name, lam, beta)`."""
+    eff_utility = str(utility)
+    if eff_utility not in VALID_SET_DECODE_UTILITIES:
+        raise ValueError(
+            f"Unknown set_decode_utility={eff_utility!r}; expected one of {VALID_SET_DECODE_UTILITIES}"
+        )
+    if eff_utility == "u14":
+        eff_utility = "u_1_4"
+
+    if utility_lambda is None and utility_beta is None:
+        if eff_utility == "bayes_f1":
+            return "bayes_f1", 0.0, 1.0
+        if eff_utility == "u_1_4":
+            return "u_1_4", 0.25, 1.0
+        return "u_lambda_beta", DEFAULT_UTILITY_LAMBDA, DEFAULT_UTILITY_BETA
+
+    default_lam = 0.0 if eff_utility == "bayes_f1" else DEFAULT_UTILITY_LAMBDA
+    default_beta = (
+        1.0 if eff_utility in ("bayes_f1", "u_1_4") else DEFAULT_UTILITY_BETA
+    )
+    lam, beta = _validate_lambda_beta(
+        default_lam if utility_lambda is None else utility_lambda,
+        default_beta if utility_beta is None else utility_beta,
+    )
+    key_lam, key_beta = round(lam, 6), round(beta, 6)
+    if key_lam == 0.0 and key_beta == 1.0:
+        canon_name = "bayes_f1"
+    elif key_lam == 0.25 and key_beta == 1.0:
+        canon_name = "u_1_4"
+    else:
+        canon_name = "u_lambda_beta"
+    return canon_name, lam, beta
+
+
 @torch.no_grad()
 def decode_from_log_probs(
     log_probs: torch.Tensor,
@@ -384,13 +516,15 @@ def decode_from_log_probs(
     tables: SubsetTables,
     top_n_subsets: int = 5,
     utility: str = "bayes_f1",
+    utility_lambda: Optional[float] = None,
+    utility_beta: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Shared Bayes decoder over the `162` subsets supporting `"bayes_f1"` and `"u_1_4"`."""
-    eff_utility = str(utility)
-    if eff_utility not in VALID_SET_DECODE_UTILITIES:
-        raise ValueError(
-            f"Unknown set_decode_utility={eff_utility!r}; expected one of {VALID_SET_DECODE_UTILITIES}"
-        )
+    """Shared Bayes decoder over the `162` subsets supporting `"bayes_f1"`, `"u_1_4"` (`"u14"`), and `U_{lambda, beta}`."""
+    eff_utility, eff_lam, eff_beta = resolve_utility_params(
+        utility=utility,
+        utility_lambda=utility_lambda,
+        utility_beta=utility_beta,
+    )
     t_dev = tables.card.device
     log_probs = log_probs.to(device=t_dev)
     subset_valid = subset_valid.to(device=t_dev)
@@ -405,6 +539,8 @@ def decode_from_log_probs(
             "set_selected_map": [],
             "set_top_subsets": [],
             "set_decode_utility": eff_utility,
+            "utility_lambda": float(eff_lam),
+            "utility_beta": float(eff_beta),
         }
     lp = log_probs.float().masked_fill(~subset_valid, float("-inf"))
     probs = torch.softmax(lp, dim=-1)
@@ -420,7 +556,7 @@ def decode_from_log_probs(
             s_best = int(torch.argmax(lp.masked_fill(~mask_k, float("-inf"))).item())
             by_k[k] = _to_cands(s_best)
 
-    util_mat = tables.u14_matrix if eff_utility == "u_1_4" else tables.f1_matrix
+    util_mat = tables.get_utility_matrix(eff_lam, eff_beta)
     exp_f1 = (probs @ util_mat.t()).masked_fill(~subset_valid, float("-inf"))
     exp_f2 = (probs @ tables.f2_matrix.t()).masked_fill(~subset_valid, float("-inf"))
     s_f1 = int(torch.argmax(exp_f1).item())
@@ -442,4 +578,6 @@ def decode_from_log_probs(
         "set_selected_map": _to_cands(s_map),
         "set_top_subsets": top_subsets,
         "set_decode_utility": eff_utility,
+        "utility_lambda": float(eff_lam),
+        "utility_beta": float(eff_beta),
     }

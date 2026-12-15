@@ -33,6 +33,7 @@ from scry_router.registry import (
     list_models,
     resolve_checkpoint_path,
 )
+from scry_router.set_head import resolve_utility_params
 from scry_router.tokens import extract_candidate_text
 
 
@@ -218,6 +219,9 @@ class ScryRouter:
         selection_policy: str = "auto",
         calibration_profile: str = "default",
         set_card_bias: Optional[Sequence[float]] = None,
+        decode_mode: Optional[str] = None,
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
         quant_meta: Optional[Dict[str, Any]] = None,
         source_dir: Optional[str | Path] = None,
     ) -> None:
@@ -234,11 +238,17 @@ class ScryRouter:
                 f"Unknown calibration_profile={calibration_profile!r}; "
                 f"expected one of {VALID_CALIBRATION_PROFILES}"
             )
-        # Validate override early so invalid length/NaN fails at construction time.
-        model.resolve_calibration_profile(
+        # Validate overrides early so invalid length/NaN/utility fails at construction time.
+        cal_init = model.resolve_calibration_profile(
             calibration_profile=calibration_profile,
             set_card_bias=set_card_bias,
         )
+        if decode_mode is not None or utility_lambda is not None or utility_beta is not None:
+            resolve_utility_params(
+                utility=cal_init.set_decode_utility if decode_mode is None else decode_mode,
+                utility_lambda=utility_lambda,
+                utility_beta=utility_beta,
+            )
 
         self.model: ScryModel = model
         self.model.eval()
@@ -248,6 +258,13 @@ class ScryRouter:
         self.calibration_profile: str = str(calibration_profile)
         self.set_card_bias_override: Optional[List[float]] = (
             [float(x) for x in set_card_bias] if set_card_bias is not None else None
+        )
+        self.decode_mode: Optional[str] = str(decode_mode) if decode_mode is not None else None
+        self.utility_lambda: Optional[float] = (
+            float(utility_lambda) if utility_lambda is not None else None
+        )
+        self.utility_beta: Optional[float] = (
+            float(utility_beta) if utility_beta is not None else None
         )
         self.quant_meta: Dict[str, Any] = dict(quant_meta or {})
         self.source_dir: Optional[str] = str(source_dir) if source_dir is not None else None
@@ -288,6 +305,9 @@ class ScryRouter:
         selection_policy: str = "auto",
         calibration_profile: str = "default",
         set_card_bias: Optional[Sequence[float]] = None,
+        decode_mode: Optional[str] = None,
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
     ) -> "ScryRouter":
         """Wrap an existing in-memory `ScryModel`."""
         return cls(
@@ -297,6 +317,9 @@ class ScryRouter:
             selection_policy=selection_policy,
             calibration_profile=calibration_profile,
             set_card_bias=set_card_bias,
+            decode_mode=decode_mode,
+            utility_lambda=utility_lambda,
+            utility_beta=utility_beta,
         )
 
     @classmethod
@@ -309,6 +332,9 @@ class ScryRouter:
         selection_policy: str = "auto",
         calibration_profile: Optional[str] = None,
         set_card_bias: Optional[Sequence[float]] = None,
+        decode_mode: Optional[str] = None,
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
         device: Optional[torch.device | str] = None,
         dtype: Optional[torch.dtype] = None,
         revision: Optional[str] = None,
@@ -399,6 +425,9 @@ class ScryRouter:
                 selection_policy=selection_policy,
                 calibration_profile=eff_cal_profile,
                 set_card_bias=set_card_bias,
+                decode_mode=decode_mode,
+                utility_lambda=utility_lambda,
+                utility_beta=utility_beta,
                 quant_meta=qmeta,
                 source_dir=cdir,
             )
@@ -425,6 +454,9 @@ class ScryRouter:
             selection_policy=selection_policy,
             calibration_profile=eff_cal_profile,
             set_card_bias=set_card_bias,
+            decode_mode=decode_mode,
+            utility_lambda=utility_lambda,
+            utility_beta=utility_beta,
             source_dir=cdir,
         )
 
@@ -496,8 +528,14 @@ class ScryRouter:
 
     @property
     def set_decode_utility(self) -> str:
-        """Effective Head-1B set decode utility (`"bayes_f1"` or `"u_1_4"`) for the active profile."""
-        return self.resolved_calibration_profile().set_decode_utility
+        """Effective Head-1B set decode utility (`"bayes_f1"`, `"u_1_4"`, or `"u_lambda_beta"`)."""
+        cal = self.resolved_calibration_profile()
+        eff_u, _, _ = resolve_utility_params(
+            utility=cal.set_decode_utility if self.decode_mode is None else self.decode_mode,
+            utility_lambda=self.utility_lambda,
+            utility_beta=self.utility_beta,
+        )
+        return eff_u
 
     def set_calibration_profile(
         self,
@@ -575,6 +613,8 @@ class ScryRouter:
             "set_selected_map",
             "set_top_subsets",
             "set_decode_utility",
+            "utility_lambda",
+            "utility_beta",
             "per_cand_token_scores",
         ):
             if key in raw:
@@ -611,6 +651,9 @@ class ScryRouter:
         selection_policy: Optional[str] = None,
         calibration_profile: Optional[str] = None,
         set_card_bias: Optional[Sequence[float]] = None,
+        decode_mode: Optional[str] = None,
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
         top_k: Optional[int] = None,
         ada_cfg: Optional[Dict[str, Any]] = None,
         glr_cfg: Optional[Dict[str, Any]] = None,
@@ -634,6 +677,18 @@ class ScryRouter:
             if (set_card_bias is None and calibration_profile is None)
             else set_card_bias
         )
+        inherit_util = decode_mode is None and calibration_profile is None
+        eff_decode_mode = self.decode_mode if inherit_util else decode_mode
+        eff_lam = (
+            self.utility_lambda
+            if (utility_lambda is None and inherit_util)
+            else utility_lambda
+        )
+        eff_beta = (
+            self.utility_beta
+            if (utility_beta is None and inherit_util)
+            else utility_beta
+        )
         cand_texts = [extract_candidate_text(c) for c in candidates]
         raw = self.model.predict_pool(
             question=question,
@@ -647,6 +702,9 @@ class ScryRouter:
             return_token_scores=return_token_scores,
             calibration_profile=eff_cal_profile,
             set_card_bias=eff_card_bias,
+            decode_mode=eff_decode_mode,
+            utility_lambda=eff_lam,
+            utility_beta=eff_beta,
         )
         return self._build_route_result(
             raw,
@@ -671,6 +729,9 @@ class ScryRouter:
         selection_policy: Optional[str] = None,
         calibration_profile: Optional[str] = None,
         set_card_bias: Optional[Sequence[float]] = None,
+        decode_mode: Optional[str] = None,
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
         top_k: Optional[int] = None,
         batch_size: int = 16,
         ada_cfg: Optional[Dict[str, Any]] = None,
@@ -695,6 +756,18 @@ class ScryRouter:
             if (set_card_bias is None and calibration_profile is None)
             else set_card_bias
         )
+        inherit_util = decode_mode is None and calibration_profile is None
+        eff_decode_mode = self.decode_mode if inherit_util else decode_mode
+        eff_lam = (
+            self.utility_lambda
+            if (utility_lambda is None and inherit_util)
+            else utility_lambda
+        )
+        eff_beta = (
+            self.utility_beta
+            if (utility_beta is None and inherit_util)
+            else utility_beta
+        )
 
         if len(questions) != len(candidates_list):
             raise ValueError(
@@ -717,6 +790,9 @@ class ScryRouter:
             return_token_scores=return_token_scores,
             calibration_profile=eff_cal_profile,
             set_card_bias=eff_card_bias,
+            decode_mode=eff_decode_mode,
+            utility_lambda=eff_lam,
+            utility_beta=eff_beta,
         )
         return [
             self._build_route_result(

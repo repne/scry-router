@@ -52,7 +52,21 @@ VALID_CALIBRATION_PROFILES: Tuple[str, ...] = (
 VALID_SET_DECODE_UTILITIES: Tuple[str, ...] = (
     "bayes_f1",
     "u_1_4",
+    "u14",
+    "u_lambda_beta",
 )
+VALID_RETRIEVAL_PRESETS: Tuple[str, ...] = (
+    "v21_recall_rr",
+    "paper_v21_repro",
+)
+VALID_POOL_MERGE_STRATEGIES: Tuple[str, ...] = (
+    "anchor_rr",
+    "legacy",
+)
+
+DEFAULT_UTILITY_LAMBDA: float = 0.25
+DEFAULT_UTILITY_BETA: float = 1.50
+DEFAULT_MAX_PINNED_ANCHORS: int = 6
 
 # Fallback floors for Head-1B `set_card_bias[0]` (|S|=1) when a custom/synthetic
 # checkpoint does not bundle `calibration_profiles.json`.
@@ -90,6 +104,8 @@ def _validate_set_decode_utility(value: Any) -> str:
         raise ValueError(
             f"Unknown set_decode_utility={util!r}; expected one of {VALID_SET_DECODE_UTILITIES}"
         )
+    if util == "u14":
+        return "u_1_4"
     return util
 
 

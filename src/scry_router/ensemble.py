@@ -24,7 +24,7 @@ from scry_router.decoders import (
     extract_adasparse_kept,
 )
 from scry_router.heads import select_dynamic_k
-from scry_router.set_head import SubsetTables, decode_from_log_probs
+from scry_router.set_head import SubsetTables, decode_from_log_probs, resolve_utility_params
 
 
 def _stable_sigmoid(x: float) -> float:
@@ -89,6 +89,9 @@ class ScryEnsemble:
         self.set_card_bias_override: Optional[List[float]] = (
             [float(x) for x in raw_bias] if raw_bias is not None else None
         )
+        self.decode_mode: Optional[str] = getattr(model_or_router, "decode_mode", None)
+        self.utility_lambda: Optional[float] = getattr(model_or_router, "utility_lambda", None)
+        self.utility_beta: Optional[float] = getattr(model_or_router, "utility_beta", None)
         self.k_ens = max(1, int(k_ens))
         self.k_ens_by_depth: Dict[int, int] = (
             {int(k): max(1, int(v)) for k, v in k_ens_by_depth.items()} if k_ens_by_depth else {}
@@ -151,7 +154,13 @@ class ScryEnsemble:
 
     @property
     def set_decode_utility(self) -> str:
-        return self._resolve_cal()[2].set_decode_utility
+        cal = self._resolve_cal()[2]
+        eff_u, _, _ = resolve_utility_params(
+            utility=cal.set_decode_utility if self.decode_mode is None else self.decode_mode,
+            utility_lambda=self.utility_lambda,
+            utility_beta=self.utility_beta,
+        )
+        return eff_u
 
     def resolve_k_ens(self, pool_size: int, override: Optional[int] = None) -> int:
         if override is not None:
@@ -207,12 +216,32 @@ class ScryEnsemble:
         bridge_anchor_mode: Optional[str] = None,
         calibration_profile: Optional[str] = None,
         set_card_bias: Optional[Sequence[float]] = None,
+        decode_mode: Optional[str] = None,
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
     ) -> Dict[str, Any]:
         del use_compiled
         self.model.eval()
         eff_cal_profile, eff_card_bias, cal = self._resolve_cal(
             calibration_profile=calibration_profile,
             set_card_bias=set_card_bias,
+        )
+        inherit_util = decode_mode is None and calibration_profile is None
+        eff_decode_mode = self.decode_mode if inherit_util else decode_mode
+        eff_lam_in = (
+            self.utility_lambda
+            if (utility_lambda is None and inherit_util)
+            else utility_lambda
+        )
+        eff_beta_in = (
+            self.utility_beta
+            if (utility_beta is None and inherit_util)
+            else utility_beta
+        )
+        eff_util_name, eff_lam, eff_beta = resolve_utility_params(
+            utility=cal.set_decode_utility if eff_decode_mode is None else eff_decode_mode,
+            utility_lambda=eff_lam_in,
+            utility_beta=eff_beta_in,
         )
         eff_tau_stop = (
             float(cal.tau_stop) if cal.tau_stop is not None else float(self.model.tau_stop)
@@ -228,7 +257,9 @@ class ScryEnsemble:
                 "suff_logit": -1e4,
                 "stop_search": False,
                 "effective_tau_stop": eff_tau_stop,
-                "set_decode_utility": cal.set_decode_utility,
+                "set_decode_utility": eff_util_name,
+                "utility_lambda": float(eff_lam),
+                "utility_beta": float(eff_beta),
                 "bridge_terms": [],
                 "spans": [],
                 "k_ens": 0,
@@ -259,6 +290,9 @@ class ScryEnsemble:
                 return_token_scores=decode_spans,
                 calibration_profile=eff_cal_profile,
                 set_card_bias=eff_card_bias,
+                decode_mode=eff_util_name,
+                utility_lambda=eff_lam,
+                utility_beta=eff_beta,
             )
         else:
             per_pass_preds = []
@@ -277,6 +311,9 @@ class ScryEnsemble:
                         return_token_scores=decode_spans,
                         calibration_profile=eff_cal_profile,
                         set_card_bias=eff_card_bias,
+                        decode_mode=eff_util_name,
+                        utility_lambda=eff_lam,
+                        utility_beta=eff_beta,
                     )
                 )
 
@@ -291,6 +328,9 @@ class ScryEnsemble:
             decode_spans=decode_spans,
             bridge_anchor_mode=bridge_anchor_mode,
             cal=cal,
+            decode_mode=eff_util_name,
+            utility_lambda=eff_lam,
+            utility_beta=eff_beta,
         )
 
     def _aggregate_perm_preds(
@@ -306,6 +346,9 @@ class ScryEnsemble:
         decode_spans: bool = True,
         bridge_anchor_mode: Optional[str] = None,
         cal: Optional[ResolvedCalibrationProfile] = None,
+        decode_mode: Optional[str] = None,
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
     ) -> Dict[str, Any]:
         eff_anchor_mode = (
             str(getattr(getattr(self.model, "config", None), "bridge_anchor_mode", "dynamic"))
@@ -532,7 +575,12 @@ class ScryEnsemble:
                 ]
                 bridge_terms = [(term_surface[k][1], float(v * inv_k)) for k, v in sorted_terms]
 
-        eff_utility = cal.set_decode_utility if cal is not None else "bayes_f1"
+        base_util = cal.set_decode_utility if cal is not None else "bayes_f1"
+        eff_utility, eff_lam, eff_beta = resolve_utility_params(
+            utility=base_util if decode_mode is None else decode_mode,
+            utility_lambda=utility_lambda,
+            utility_beta=utility_beta,
+        )
         out_dict: Dict[str, Any] = {
             "scores": scores_avg,
             "probs": probs_avg,
@@ -542,6 +590,8 @@ class ScryEnsemble:
             "stop_search": stop_search,
             "effective_tau_stop": tau_stop,
             "set_decode_utility": eff_utility,
+            "utility_lambda": float(eff_lam),
+            "utility_beta": float(eff_beta),
             "bridge_terms": bridge_terms,
             "spans": spans_all,
             "k_ens": int(eff_k_ens),
@@ -583,6 +633,8 @@ class ScryEnsemble:
                 slot_valid=slot_valid_t,
                 tables=self._tables,
                 utility=eff_utility,
+                utility_lambda=eff_lam,
+                utility_beta=eff_beta,
             )
             out_dict.update(dec)
             out_dict["subset_logits_162"] = [float(x) for x in subset_logits_162.tolist()]
@@ -604,11 +656,31 @@ class ScryEnsemble:
         bridge_anchor_mode: Optional[str] = None,
         calibration_profile: Optional[str] = None,
         set_card_bias: Optional[Sequence[float]] = None,
+        decode_mode: Optional[str] = None,
+        utility_lambda: Optional[float] = None,
+        utility_beta: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """Cross-pool batched ensemble inference."""
         eff_cal_profile, eff_card_bias, cal = self._resolve_cal(
             calibration_profile=calibration_profile,
             set_card_bias=set_card_bias,
+        )
+        inherit_util = decode_mode is None and calibration_profile is None
+        eff_decode_mode = self.decode_mode if inherit_util else decode_mode
+        eff_lam_in = (
+            self.utility_lambda
+            if (utility_lambda is None and inherit_util)
+            else utility_lambda
+        )
+        eff_beta_in = (
+            self.utility_beta
+            if (utility_beta is None and inherit_util)
+            else utility_beta
+        )
+        eff_util_name, eff_lam, eff_beta = resolve_utility_params(
+            utility=cal.set_decode_utility if eff_decode_mode is None else eff_decode_mode,
+            utility_lambda=eff_lam_in,
+            utility_beta=eff_beta_in,
         )
         eff_tau_stop = (
             float(cal.tau_stop) if cal.tau_stop is not None else float(self.model.tau_stop)
@@ -629,6 +701,9 @@ class ScryEnsemble:
                     bridge_anchor_mode=bridge_anchor_mode,
                     calibration_profile=eff_cal_profile,
                     set_card_bias=eff_card_bias,
+                    decode_mode=eff_util_name,
+                    utility_lambda=eff_lam,
+                    utility_beta=eff_beta,
                 )
                 for q, cands in zip(questions, candidates_list)
             ]
@@ -666,6 +741,9 @@ class ScryEnsemble:
                 return_token_scores=decode_spans,
                 calibration_profile=eff_cal_profile,
                 set_card_bias=eff_card_bias,
+                decode_mode=eff_util_name,
+                utility_lambda=eff_lam,
+                utility_beta=eff_beta,
             )
             if flat_q
             else []
@@ -682,7 +760,9 @@ class ScryEnsemble:
                         "suff_logit": -1e4,
                         "stop_search": False,
                         "effective_tau_stop": eff_tau_stop,
-                        "set_decode_utility": cal.set_decode_utility,
+                        "set_decode_utility": eff_util_name,
+                        "utility_lambda": float(eff_lam),
+                        "utility_beta": float(eff_beta),
                         "bridge_terms": [],
                         "spans": [],
                         "k_ens": 0,
@@ -701,6 +781,9 @@ class ScryEnsemble:
                     decode_spans=decode_spans,
                     bridge_anchor_mode=bridge_anchor_mode,
                     cal=cal,
+                    decode_mode=eff_util_name,
+                    utility_lambda=eff_lam,
+                    utility_beta=eff_beta,
                 )
             )
         return out
